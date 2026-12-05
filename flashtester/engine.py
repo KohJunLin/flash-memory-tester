@@ -74,6 +74,7 @@ class TestResult:
     cancelled: bool = False
     disconnected: bool = False
     fatal_error: str | None = None
+    error_kind: str = ""                       # "blocked" (security software), "in_use" (card busy), or ""
     planned_bytes: int = 0                     # bytes the test set out to cover (the map's full width)
     existing_bytes: int = 0                    # full mode: space already used by files when the test began
     writes_ignored: bool = False               # the card returned unchanged content after being written
@@ -209,9 +210,10 @@ class _Base:
             self.res.cancelled = True
         except DeviceDisconnected as e:
             self.res.disconnected = True
-            self.res.fatal_error = str(e)
+            self.res.fatal_error = winio.describe(e)
         except Exception as e:  # noqa: BLE001 - surfaced to the user
-            self.res.fatal_error = str(e)
+            self.res.fatal_error = winio.describe(e)
+            self.res.error_kind = getattr(e, "error_kind", "")
         finally:
             self.res.finished = datetime.now().isoformat(timespec="seconds")
             self.res.good_bytes = max(self.res.tested_bytes - self.res.bad_bytes, 0)
@@ -333,7 +335,7 @@ class FullTest(_Base):
                 except OSError as e:
                     if not self.device_alive() or attempt == 2:
                         res.notes.append(f"The test folder {TEST_DIR} could not be removed from the card "
-                                         f"({e}). You can delete it yourself.")
+                                         f"({winio.describe(e)}). You can delete it yourself.")
                         break
                     time.sleep(1)
 
@@ -424,7 +426,7 @@ class FullTest(_Base):
                 except WinIOError as e:
                     self.io_error(e)
                     res.write_errors += 1
-                    res.notes.append(f"A test file could not be created at {winio.fmt_gb(off)}: {e}")
+                    res.notes.append(f"A test file could not be created at {winio.fmt_gb(off)}: {winio.describe(e)}")
                     break
                 pos = 0
                 try:
@@ -442,7 +444,7 @@ class FullTest(_Base):
                             else:
                                 self.io_error(e)
                                 res.write_errors += 1
-                                res.notes.append(f"Write error at {winio.fmt_gb(off + pos)}: {e}")
+                                res.notes.append(f"Write error at {winio.fmt_gb(off + pos)}: {winio.describe(e)}")
                             stop = True
                             break
                         pos += FULL_CHUNK
@@ -584,9 +586,25 @@ SECURITY_ADVICE = ("This is usually security software (antivirus or ransomware p
 
 
 class QuickTestBlocked(RuntimeError):
+    error_kind = "blocked"
+
     def __init__(self, detail: str):
         super().__init__("Windows did not let this app write to the card directly, which the quick test needs. "
-                         f"Nothing on the card was changed. {SECURITY_ADVICE} ({detail})")
+                         f"Nothing on the card was changed. {SECURITY_ADVICE} Details: {detail}")
+
+
+class WritesBlockedMidway(QuickTestBlocked):
+    def __init__(self):
+        RuntimeError.__init__(self, "Windows stopped letting the app write to the card part-way through the "
+                                    "test, so it was stopped without a result. " + SECURITY_ADVICE)
+
+
+class CardInUse(RuntimeError):
+    error_kind = "in_use"
+
+    def __init__(self):
+        super().__init__("Another program is using the card, so the quick test can't lock it. Close any "
+                         "programs, documents or File Explorer windows using the card and try again.")
 
 
 def _backup_paths(run_id: int):
@@ -698,9 +716,7 @@ class _LockedVolume:
                 self.h.ioctl(winio.FSCTL_LOCK_VOLUME)
             except WinIOError as e:
                 # Never force it: programs with files open on the card could lose unsaved work.
-                raise RuntimeError("Another program is using the card, so the quick test can't lock it. Close "
-                                   "any programs, documents or File Explorer windows using the card and try "
-                                   "again.") from e
+                raise CardInUse() from e
             self.h.ioctl(winio.FSCTL_DISMOUNT_VOLUME)       # safe now: nothing else has it open
             try:
                 self.h.ioctl(winio.FSCTL_ALLOW_EXTENDED_DASD_IO)
@@ -845,7 +861,7 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
         try:
             vol = _LockedVolume(letter)
         except (WinIOError, RuntimeError) as e:
-            return False, f"Could not open the card in {letter}: ({e})."
+            return False, f"Could not open the card in {letter}: ({winio.describe(e)})."
         if vol.length != meta["length"]:
             return False, f"The card in {letter}: is not the one that was being tested. Insert that card and try again."
 
@@ -902,7 +918,7 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
             if progress:
                 progress(k + 1, len(todo))
     except WinIOError as e:
-        return False, f"The saved data could not be read ({e})."
+        return False, f"The saved data could not be read ({winio.describe(e)})."
     finally:
         for b in (buf, chk):
             if b:
@@ -1007,15 +1023,15 @@ class QuickTest(_Base):
                     vol.read(small, pos[0], SECT)
                 except WinIOError as e:
                     self.io_error(e)          # unplugged raises its own error
-                    raise RuntimeError(f"The card could not be read, so it was not tested. ({e})") from e
+                    raise RuntimeError(f"The card could not be read, so it was not tested. ({winio.describe(e)})") from e
                 try:
                     vol.write(small, pos[0], SECT)
                 except WinIOError as e:
                     self.io_error(e)          # unplugged / write-protected raise their own errors
                     if e.errno == ERROR_ACCESS_DENIED:
-                        raise QuickTestBlocked(str(e)) from e
+                        raise QuickTestBlocked(winio.describe(e)) from e
                     raise RuntimeError("The card refused a test write, so it was not tested. Nothing on it was "
-                                       f"changed. The card may be faulty or locked. ({e})") from e
+                                       f"changed. The card may be faulty or locked. ({winio.describe(e)})") from e
             finally:
                 small.free()
 
@@ -1072,9 +1088,7 @@ class QuickTest(_Base):
                     self.io_error(e)
                     if e.errno == ERROR_ACCESS_DENIED:
                         # Blocked (security software), not a fault of the card: no verdict.
-                        raise RuntimeError("Windows stopped letting the app write to the card part-way through "
-                                           "the test, so it was stopped without a result. "
-                                           + SECURITY_ADVICE) from e
+                        raise WritesBlockedMidway() from e
                     res.write_errors += 1
                     write_failed.add(i)          # may still be partly written: restored like the rest
                     if res.write_errors == 1:
@@ -1152,7 +1166,7 @@ class QuickTest(_Base):
                 try:
                     restored = self._restore(vol, pos, bin_path, buf, exp, unreadable)
                 except Exception as e:  # noqa: BLE001
-                    res.notes.append(f"Original data could not be put back automatically ({e}).")
+                    res.notes.append(f"Original data could not be put back automatically ({winio.describe(e)}).")
             if restored:              # restored, or nothing was ever written: the backup isn't needed
                 for p in (bin_path, json_path):
                     try:

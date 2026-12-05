@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from datetime import datetime
 
 from . import APP_NAME, __version__, winio
@@ -317,7 +318,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
 
     # ---------- stat tiles
     checked = r.get("checked_samples", n)
-    if kind == "incomplete" and a.get("nothing_checked"):
+    if kind == "error" or (kind == "incomplete" and a.get("nothing_checked")):
         works, works_k = "—", "Checked and working"
         fails, fails_k = "—", "Checked and failing"
     elif kind == "not_saving" and quick:
@@ -365,7 +366,14 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     else:
         covered = (f"{gb(tested)} was written and checked (the card’s free space, out of {gb(d.get('total'))} in total"
                    f"{existing_txt})")
-    if quick:
+    if kind == "error":
+        what = ("check up to 256 evenly spaced spots across the whole card, saving and putting back the card’s "
+                "own data at each one" if quick else
+                "fill the card’s free space with test data and read every byte back")
+        tested_html = f"""
+  <p><b>Nothing was tested.</b> The test stopped before it checked any part of the card, for the reason
+  given above. It was going to {what}.</p>"""
+    elif quick:
         tested_html = f"""
   <p>The quick test checked {n} evenly spaced spots across the whole card, from the very start to the very
   end. At each spot it first saved the card’s existing data, wrote 1 MB of test data, read it back to check it,
@@ -427,6 +435,8 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
   <div class="cells">{cells_html}</div>
   <div class="axis"{f' style="height:{axis_h}"' if axis_h else ''}><span style="left:0">{axis_start}</span>{marker}<span style="right:0">End ({map_span}{' of free space' if a['has_existing'] else ''})</span></div>
   <div class="legend">{''.join(legend)}</div>"""
+    if kind == "error":
+        map_html = "\n  <p>Nothing, because the test did not get as far as checking the card.</p>"
 
     # ---------- findings bullets
     f = []
@@ -579,8 +589,19 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                          "drops out on its own can also be a sign of a faulty or fake card.")
         aside = ""
     else:
-        means = "<p>No conclusion can be drawn because the test could not run.</p>"
-        steps = ["<b>Check the card is inserted properly</b> and not write-protected, then try again."]
+        means = "<p>No conclusion can be drawn about the card, because the test could not run.</p>"
+        if r.get("error_kind") == "blocked":
+            steps = ["<b>Use the full test instead.</b> It writes ordinary files, so security software doesn’t "
+                     "stop it, and you don’t need to change any settings.",
+                     "<b>If you want the quick test anyway</b>, follow <i>My security software warns about the "
+                     "app</i> in the README: allow only the official download, kept in a protected folder such "
+                     "as Program Files, and remove the permission again after testing."]
+        elif r.get("error_kind") == "in_use":
+            steps = ["<b>Close everything using the card</b>: File Explorer windows, photo programs and open "
+                     "documents. Then start the test again."]
+        else:
+            steps = ["<b>Check the card is inserted properly</b> and not write-protected, then try again.",
+                     "<b>If it keeps happening</b>, try another USB port or card reader, or the other type of test."]
         aside = ""
     steps_html = "".join(f"<li>{s}</li>" for s in steps)
 
@@ -619,6 +640,9 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                   "read back with the system cache disabled and compared byte for byte. A failed block carrying another block’s stamp "
                   "means data is being overwritten; one with no valid stamp means it was never stored. Speeds may be limited by the "
                   "card reader, so they are not used as evidence. Existing files on the card are not touched.")
+    if kind == "error":
+        method = ("This describes how the test normally works; this time it stopped before checking the card. "
+                  + method)
     method += f" Report produced by {APP_NAME} {__version__}."
 
     footer_l = f"{APP_NAME} report · {card} · {date_s}"
@@ -671,6 +695,16 @@ def find_edge() -> str | None:
 
 
 def html_to_pdf(html_path: str, pdf_path: str) -> bool:
+    """Print with Edge; if that fails (e.g. security software held Edge up), wait a moment and try once more."""
+    for attempt in range(2):
+        if attempt:
+            time.sleep(3)
+        if _edge_print(html_path, pdf_path):
+            return True
+    return False
+
+
+def _edge_print(html_path: str, pdf_path: str) -> bool:
     edge = find_edge()
     if not edge:
         return False

@@ -65,7 +65,21 @@ k32.GetVolumeInformationW.argtypes = [wt.LPCWSTR, wt.LPWSTR, wt.DWORD, ctypes.c_
 
 
 class WinIOError(OSError):
-    pass
+    def __str__(self) -> str:                # the message already names the Windows error
+        return self.strerror or super().__str__()
+
+
+def describe(e: BaseException) -> str:
+    """An error as plain text for people: no Python labels such as "[Errno 5]" or "[WinError 5]"."""
+    if isinstance(e, WinIOError):
+        return str(e)
+    if isinstance(e, OSError) and e.strerror:
+        text = e.strerror.rstrip(".")
+        if e.filename:
+            text += f": {e.filename}"
+        code = getattr(e, "winerror", None)
+        return text + (f" (Windows error {code})" if code else "")
+    return str(e)
 
 
 def _err(msg: str) -> WinIOError:

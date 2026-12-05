@@ -345,7 +345,7 @@ class App(tk.Tk):
                 ok, msg = engine.restore_backup(
                     meta, progress=lambda k, n: emit("log", text=f"Putting back spot {k} of {n}…"))
             except Exception as e:  # noqa: BLE001
-                ok, msg = False, str(e)
+                ok, msg = False, winio.describe(e)
             emit("restored", ok=ok, msg=msg)
 
         self._set_inputs(False)
@@ -473,7 +473,7 @@ class App(tk.Tk):
                 path, analysis = report.save_report(result.to_dict(), self.run_brand, self.run_claimed)
                 emit("finished", result=result, path=path, analysis=analysis)
             except Exception as e:  # noqa: BLE001
-                emit("finished", result=result, path=None, analysis=None, error=str(e))
+                emit("finished", result=result, path=None, analysis=None, error=winio.describe(e))
 
         self.phase_lbl.config(text="Starting…")
         self.worker = threading.Thread(target=work, daemon=True)
