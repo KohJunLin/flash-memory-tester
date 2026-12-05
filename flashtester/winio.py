@@ -334,21 +334,6 @@ def is_admin() -> bool:
         return False
 
 
-def relaunch_as_admin(extra_args: list[str] | None = None) -> bool:
-    """Start this program again with a UAC prompt. Returns True if launched."""
-    if getattr(sys, "frozen", False):
-        exe, params = sys.executable, list(sys.argv[1:])
-    else:
-        exe = sys.executable.replace("python.exe", "pythonw.exe")
-        params = [os.path.abspath(sys.argv[0])] + sys.argv[1:]
-    params += extra_args or []
-    arg = subprocess.list2cmdline(params)
-    shell32.ShellExecuteW.argtypes = [wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, ctypes.c_int]
-    shell32.ShellExecuteW.restype = ctypes.c_void_p
-    r = shell32.ShellExecuteW(None, "runas", exe, arg, None, 1)
-    return (r or 0) > 32
-
-
 def documents_folder() -> str:
     buf = ctypes.create_unicode_buffer(260)
     shell32.SHGetFolderPathW.argtypes = [wt.HWND, ctypes.c_int, wt.HANDLE, wt.DWORD, wt.LPWSTR]

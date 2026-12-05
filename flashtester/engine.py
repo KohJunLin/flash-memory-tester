@@ -16,11 +16,14 @@ Events are delivered through a callback so the GUI can run the test in a thread.
 """
 from __future__ import annotations
 
+import ctypes
+import hashlib
 import json
 import os
 import random
 import re
 import shutil
+import stat
 import struct
 import threading
 import time
@@ -96,6 +99,7 @@ class TestResult:
     bad_samples: int = 0
     unreadable_samples: int = 0
     restore_problems: int = 0
+    backup_kept: bool = False                  # quick test: original data still saved on this PC
     cells: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
@@ -210,22 +214,50 @@ class _Base:
 
 
 # ------------------------------------------------------------------ full test
+def _is_link(path: str) -> bool:
+    """True for symbolic links, junctions and other reparse points: never follow them, since one on
+    the card could point anywhere on the PC."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _remove_link(path: str) -> None:
+    """Remove a link itself, never what it points to."""
+    try:
+        os.rmdir(path)           # directory link or junction
+    except OSError:
+        os.unlink(path)
+
+
+def _remove_any(path: str) -> None:
+    """Delete a file, folder tree or link on the card without following links."""
+    if _is_link(path):
+        _remove_link(path)
+    elif os.path.isdir(path):
+        shutil.rmtree(path, onerror=_force_remove)
+    elif os.path.lexists(path):
+        _force_remove(os.remove, path, None)
+
+
 def wipe_drive(drive: winio.DriveInfo, log: Event | None = None) -> None:
     """Delete everything at the root of the card except System Volume Information."""
     root = drive.root
     for name in os.listdir(root):
         if name.lower() == "system volume information":
             continue
-        p = os.path.join(root, name)
-        if os.path.isdir(p) and not os.path.islink(p):
-            shutil.rmtree(p, onerror=_force_remove)
-        else:
-            _force_remove(os.remove, p, None)
+        _remove_any(os.path.join(root, name))
     if log:
         log("log", text="Deleted existing files on the card.")
 
 
-def _force_remove(func, path, _exc):
+def _force_remove(func, path, exc):
+    """rmtree error handler: clear read-only and retry a delete. Anything else (such as rmtree
+    refusing to follow a link) is raised, never ignored."""
+    if func not in (os.remove, os.unlink, os.rmdir):
+        raise exc[1] if isinstance(exc, tuple) and exc[1] else OSError(f"Could not delete {path}")
     try:
         os.chmod(path, 0o666)
     except OSError:
@@ -255,9 +287,9 @@ class FullTest(_Base):
                                            "nothing was deleted. Check the card and start the test again.")
                     self.phase("Deleting existing files", 0)
                     wipe_drive(self.drive, self.emit)
-                if os.path.isdir(self.dir):
-                    shutil.rmtree(self.dir, onerror=_force_remove)
-                os.makedirs(self.dir, exist_ok=True)
+                _remove_any(self.dir)
+                os.mkdir(self.dir)               # fails if anything appeared there meanwhile
+                self._check_test_dir()
             except OSError as e:
                 self.io_error(e)
                 raise
@@ -288,13 +320,21 @@ class FullTest(_Base):
             self.emit("phase", name="Removing test files", total=0)
             for _ in range(3):
                 try:
-                    if os.path.isdir(self.dir):
-                        shutil.rmtree(self.dir, onerror=_force_remove)
+                    _remove_any(self.dir)
                     break
                 except OSError:
                     if not self.device_alive():
                         break
                     time.sleep(1)
+
+    def _check_test_dir(self):
+        """The test folder must be a real folder on the card, not a link to somewhere else."""
+        real = os.path.normcase(os.path.realpath(self.dir))
+        root = os.path.normcase(os.path.realpath(self.drive.root))
+        if _is_link(self.dir) or not os.path.isdir(self.dir) or os.path.dirname(real) != root.rstrip("\\/") and \
+                os.path.dirname(real) != root:
+            raise RuntimeError(f"The test folder on {self.drive.letter}: is a link to somewhere else, so the "
+                               "test was stopped before writing anything.")
 
     def _cell(self, pos: int) -> int:
         return min(int(pos / self.cell_size), MAP_CELLS - 1)
@@ -422,7 +462,11 @@ class FullTest(_Base):
         total = sum(f[2] for f in files)
         pat = Pattern(self.run_id, FULL_CHUNK)
         buf = AlignedBuffer(FULL_CHUNK)
-        exp = AlignedBuffer(FULL_CHUNK)
+        try:
+            exp = AlignedBuffer(FULL_CHUNK)
+        except BaseException:
+            buf.free()
+            raise
         self.phase("Checking test data", total)
         t0 = time.time()
         done = 0
@@ -519,16 +563,20 @@ class FullTest(_Base):
 # still refuse the raw writes; a write check before the test catches that with nothing changed.
 QUICK_SAMPLES = 256
 QUICK_SAMPLE_SIZE = 1024 * 1024
-BOOT_BYTES = 512                 # the volume's first sector: never touched by the test, used as its fingerprint
 BACKUP_PREFIX = "quick-backup-"
+BACKUP_VERSION = 2
+ERROR_ACCESS_DENIED = 5
+SECURITY_ADVICE = ("This is usually security software (antivirus or ransomware protection) that stops programs "
+                   "writing to disks directly. Use the full test instead: it doesn't need this. If you still want "
+                   "the quick test, allow the app in your security software only if you downloaded it from the "
+                   "official release page, keep it in a folder only administrators can change (such as Program "
+                   "Files), and remove the permission again after testing.")
 
 
 class QuickTestBlocked(RuntimeError):
     def __init__(self, detail: str):
         super().__init__("Windows did not let this app write to the card directly, which the quick test needs. "
-                         "This is usually security software that blocks direct disk writes (for example Acronis "
-                         "Active Protection); allowing FlashMemoryTester.exe in it fixes this. Nothing on the card "
-                         f"was changed. You can use the full test instead. ({detail})")
+                         f"Nothing on the card was changed. {SECURITY_ADVICE} ({detail})")
 
 
 def _backup_paths(run_id: int):
@@ -551,24 +599,26 @@ def _write_json_atomic(path: str, data: dict) -> None:
         json.dump(data, f)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    # Write-through: the rename is on disk before this returns, and so before the card is written to.
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    if not k32.MoveFileExW(tmp, path, 0x1 | 0x8):           # REPLACE_EXISTING | WRITE_THROUGH
+        raise OSError(ctypes.get_last_error(), f"Could not save {path}")
 
 
 def _valid_meta(meta: dict) -> bool:
     """Structural checks on a backup's details, so a damaged or edited file can't direct writes
-    to odd places. Where it may write is checked again against the card itself before restoring."""
+    to odd places. The spots must be exactly the ones the quick test uses for a card of that size.
+    What is written is decided again from the card itself before restoring."""
     try:
         size, length, pos = meta["sample_size"], meta["length"], meta["positions"]
         skip = meta.get("skip", [])
-        return (size == QUICK_SAMPLE_SIZE and isinstance(length, int) and length > 0
+        return (meta.get("version") == BACKUP_VERSION and size == QUICK_SAMPLE_SIZE
+                and isinstance(length, int) and length > 0
                 and isinstance(meta["letter"], str) and len(meta["letter"]) == 1 and meta["letter"].isalpha()
-                and isinstance(meta["boot_sha256"], str) and len(meta["boot_sha256"]) == 64
                 and isinstance(meta["bin_sha256"], str) and len(meta["bin_sha256"]) == 64
-                and isinstance(pos, list) and 0 < len(pos) <= QUICK_SAMPLES
-                and all(isinstance(p, int) and p >= SECT and p % SECT == 0 and p + size <= length for p in pos)
-                and all(b - a >= size for a, b in zip(pos, pos[1:]))
-                and all(isinstance(i, int) and 0 <= i < len(pos) for i in skip))
-    except (KeyError, TypeError):
+                and isinstance(pos, list) and len(pos) >= 2 and pos == quick_positions(length, QUICK_SAMPLES, size)
+                and isinstance(skip, list) and all(isinstance(i, int) and 0 <= i < len(pos) for i in skip))
+    except Exception:  # noqa: BLE001 - any malformed content just makes it invalid
         return False
 
 
@@ -584,27 +634,37 @@ def pending_backups() -> list[dict]:
         stem = name[:-5]
         if not re.fullmatch(BACKUP_PREFIX + "[0-9a-f]{16}", stem):
             continue
+        jpath = os.path.join(folder, name)
         try:
-            with open(os.path.join(folder, name), encoding="utf-8") as f:
+            if os.path.getsize(jpath) > 256 * 1024:          # far bigger than any real one
+                raise ValueError("too large")
+            with open(jpath, encoding="utf-8") as f:
                 meta = json.load(f)
-        except (OSError, ValueError):
-            continue
-        if not isinstance(meta, dict):
-            continue
-        meta["_json"] = os.path.join(folder, name)
+            if not isinstance(meta, dict):
+                raise ValueError("not an object")
+        except Exception:  # noqa: BLE001 - unreadable or malformed: offered for deletion only
+            meta = {}
+        meta["_json"] = jpath
         meta["_bin"] = os.path.join(folder, stem + ".bin")
-        meta["_valid"] = _valid_meta(meta) and os.path.isfile(meta["_bin"]) \
-            and os.path.getsize(meta["_bin"]) == len(meta["positions"]) * meta["sample_size"]
+        meta["_run_id"] = int(stem[len(BACKUP_PREFIX):], 16)
+        try:
+            meta["_valid"] = _valid_meta(meta) and os.path.isfile(meta["_bin"]) \
+                and os.path.getsize(meta["_bin"]) == len(meta["positions"]) * meta["sample_size"]
+        except Exception:  # noqa: BLE001
+            meta["_valid"] = False
         out.append(meta)
-    # A data file with no details file is a backup that never finished (killed while saving): the
-    # card wasn't written to yet, so it isn't needed.
+    # A data file with no details file is a backup that never finished (stopped while saving). The
+    # details file is safely on disk before the card is first written to, so the card wasn't changed
+    # and these aren't needed.
     for name in names:
-        if name.startswith(BACKUP_PREFIX) and name.endswith(".bin") and name[:-4] + ".json" not in names:
+        unfinished = (name.endswith(".bin") and name[:-4] + ".json" not in names) or \
+            (name.endswith(".json.tmp") and name[:-4] not in names)
+        if name.startswith(BACKUP_PREFIX) and unfinished:
             try:
                 os.remove(os.path.join(folder, name))
             except OSError:
                 pass
-    out.sort(key=lambda m: str(m.get("created", "")), reverse=True)
+    out.sort(key=lambda m: (str(m.get("created", "")), m["_json"]), reverse=True)
     return out
 
 
@@ -626,15 +686,12 @@ class _LockedVolume:
         try:
             try:
                 self.h.ioctl(winio.FSCTL_LOCK_VOLUME)
-            except WinIOError:
-                # Something has files open on the card: force it to let go.
-                self.h.ioctl(winio.FSCTL_DISMOUNT_VOLUME)
-                try:
-                    self.h.ioctl(winio.FSCTL_LOCK_VOLUME)
-                except WinIOError as e:
-                    raise RuntimeError("Windows would not give exclusive access to the card. Close any "
-                                       "programs or windows using it and try again.") from e
-            self.h.ioctl(winio.FSCTL_DISMOUNT_VOLUME)
+            except WinIOError as e:
+                # Never force it: programs with files open on the card could lose unsaved work.
+                raise RuntimeError("Another program is using the card, so the quick test can't lock it. Close "
+                                   "any programs, documents or File Explorer windows using the card and try "
+                                   "again.") from e
+            self.h.ioctl(winio.FSCTL_DISMOUNT_VOLUME)       # safe now: nothing else has it open
             try:
                 self.h.ioctl(winio.FSCTL_ALLOW_EXTENDED_DASD_IO)
             except WinIOError:
@@ -667,16 +724,6 @@ class _LockedVolume:
         self.h.close()
 
 
-def _boot_sha256(vol) -> str:
-    import hashlib
-    b = AlignedBuffer(SECT)
-    try:
-        vol.read(b, 0, SECT)
-        return hashlib.sha256(bytes(b.view[:BOOT_BYTES])).hexdigest()
-    finally:
-        b.free()
-
-
 def _put_back(vol, buf, chk, pos: int, original: bytes) -> str:
     """Write a spot's original data back and read it again. Returns "ok" (holds its original data),
     "unconfirmed" (the write was accepted but it reads back differently, as on a fake or faulty
@@ -697,55 +744,140 @@ def _put_back(vol, buf, chk, pos: int, original: bytes) -> str:
     return "ok" if same else ("unconfirmed" if accepted else "refused")
 
 
-def restore_backup(meta: dict) -> tuple[bool, str]:
-    """Put a leftover quick-test backup back on its card. The backup is only deleted once every
-    spot is confirmed to hold its original data."""
+def _spot_state(now: bytes, original: bytes, pat: Pattern) -> str:
+    """What a spot on the card holds now: "original" (its saved data), "ours" (at least one 4 KB
+    block of this test's data) or "foreign" (something else: new data written since, or noise
+    from a fake card's missing memory)."""
+    ours = foreign = False
+    for s in range(0, len(now), SECT):
+        if now[s:s + SECT] == original[s:s + SECT]:
+            continue
+        if pat.stamp_of(now, s) is not None:
+            ours = True
+        else:
+            foreign = True
+    return "ours" if ours else ("foreign" if foreign else "original")
+
+
+def _merge_spot(now: bytes, original: bytes, pat: Pattern) -> tuple[bytes, int]:
+    """The data to write back to a spot: the original for every 4 KB block that holds this test's
+    data, and what is there now for every other block, so anything written since is kept.
+    Returns (data, number of blocks kept as they are)."""
+    out, kept = bytearray(original), 0
+    for s in range(0, len(now), SECT):
+        if now[s:s + SECT] != original[s:s + SECT] and pat.stamp_of(now, s) is None:
+            out[s:s + SECT] = now[s:s + SECT]
+            kept += 1
+    return bytes(out), kept
+
+
+def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = None) -> tuple[bool, str]:
+    """Put a leftover quick-test backup back on its card. Only spots that still hold this test's
+    own data are written, so a backup can never overwrite a card that wasn't tested, or data
+    written to the card since. The backup is deleted only once nothing more can be put back."""
     if not meta.get("_valid"):
         return False, "This saved data is incomplete or damaged, so it can't be put back safely."
     letter = meta["letter"].upper()
     if not winio.is_testable_removable(letter) or letter in winio.app_drive_letters():
         return False, f"Insert the same card as drive {letter}: and try again."
-    if _sha256_file(meta["_bin"]) != meta["bin_sha256"]:
-        return False, "The saved data has changed since it was saved, so it can't be put back safely."
     info = winio.get_drive_info(letter)          # None if the test left the file system unreadable
     if info is not None and meta.get("serial") and info.serial != meta["serial"]:
         return False, f"The card in {letter}: is not the one that was being tested. Insert that card and try again."
+    size, pos = meta["sample_size"], meta["positions"]
+    skip = set(meta.get("skip", []))
+    pat = Pattern(meta["_run_id"], size)
+    src = vol = buf = chk = None
     try:
-        vol = _LockedVolume(letter)
-    except (WinIOError, RuntimeError) as e:
-        return False, f"Could not open the card in {letter}: ({e})."
-    size = meta["sample_size"]
-    buf, chk = AlignedBuffer(size), AlignedBuffer(size)
-    try:
-        if vol.length != meta["length"] or _boot_sha256(vol) != meta["boot_sha256"]:
+        # Opened so that no other program can change it until we are done.
+        src = Handle(meta["_bin"], write=False, share=winio.FILE_SHARE_READ)
+        buf, chk = AlignedBuffer(size), AlignedBuffer(size)
+        h = hashlib.sha256()
+        for i in range(len(pos)):
+            src.seek(i * size)
+            src.read(buf, size)
+            h.update(buf.view)
+        if h.hexdigest() != meta["bin_sha256"]:
+            return False, "The saved data has changed since it was saved, so it can't be put back safely."
+        try:
+            vol = _LockedVolume(letter)
+        except (WinIOError, RuntimeError) as e:
+            return False, f"Could not open the card in {letter}: ({e})."
+        if vol.length != meta["length"]:
             return False, f"The card in {letter}: is not the one that was being tested. Insert that card and try again."
-        skip = set(meta.get("skip", []))
-        refused = unconfirmed = 0
-        with open(meta["_bin"], "rb") as f:
-            data = [f.read(size) for _ in meta["positions"]]
-        # Highest spots first: on a wrap-around fake they land on lower ones, which are then fixed last.
-        for i in reversed(range(len(meta["positions"]))):
+
+        # 1. look at every spot first, and write nothing unless this test's data is really there
+        todo, unknown, foreign = [], [], 0
+        for i, p in enumerate(pos):
             if i in skip:
                 continue
-            st = _put_back(vol, buf, chk, meta["positions"][i], data[i])
+            src.seek(i * size)
+            src.read(buf, size)
+            try:
+                vol.read(chk, p, size)
+            except WinIOError:
+                if not vol.alive():
+                    return False, "The card was disconnected. Insert it and try again."
+                unknown.append(i)
+                continue
+            state = _spot_state(bytes(chk.view), bytes(buf.view), pat)
+            if state == "ours":
+                todo.append(i)
+            elif state == "foreign":
+                foreign += 1
+        if not todo:
+            if foreign:
+                return False, (f"The card in {letter}: doesn't hold this test's data any more, so nothing was "
+                               "changed. It may be a different card, or the card was reformatted or used since. "
+                               "If so, choose No next time to delete the saved data.")
+            discard_backup(meta)
+            return True, "The card already holds its original data, so nothing needed putting back."
+        todo = sorted(todo + unknown)
+
+        # 2. put those spots back, highest first: on a wrap-around fake they land on lower ones,
+        #    which are then fixed last
+        refused = unconfirmed = 0
+        for k, i in enumerate(reversed(todo)):
+            src.seek(i * size)
+            src.read(buf, size)
+            data = bytes(buf.view)
+            if i not in unknown:
+                try:
+                    vol.read(chk, pos[i], size)
+                    data, kept = _merge_spot(bytes(chk.view), data, pat)
+                    foreign += 1 if kept else 0
+                except WinIOError:
+                    pass
+            st = _put_back(vol, buf, chk, pos[i], data)
             if st == "refused":
                 if not vol.alive():
                     return False, "The card was disconnected while restoring. Insert it and try again."
                 refused += 1
             elif st == "unconfirmed":
                 unconfirmed += 1
+            if progress:
+                progress(k + 1, len(todo))
+    except WinIOError as e:
+        return False, f"The saved data could not be read ({e})."
     finally:
-        buf.free()
-        chk.free()
-        vol.close()
+        for b in (buf, chk):
+            if b:
+                b.free()
+        if vol:
+            vol.close()
+        if src:
+            src.close()
     if refused:
-        return False, (f"{refused} spot(s) could not be put back. The saved data is kept, so you can try again "
-                       "(for example after allowing the app in your security software).")
+        return False, (f"{refused} spot(s) could not be put back. The saved data is kept, so you can try again. "
+                       + SECURITY_ADVICE)
     discard_backup(meta)
+    msg = "The card's original data was put back."
+    if foreign:
+        msg += (f" Parts of {foreign} spot(s) held other data and were left as they are (normal on a fake "
+                "card; otherwise the card was used after the test).")
     if unconfirmed:
-        return True, (f"The card's original data was put back, but {unconfirmed} spot(s) don't read it back "
-                      "correctly, which usually means the card is faulty or fake.")
-    return True, "The card's original data was put back."
+        msg += (f" {unconfirmed} spot(s) don't read back correctly, which usually means the card is faulty "
+                "or fake.")
+    return True, msg
 
 
 def quick_positions(length: int, n: int, size: int) -> list[int]:
@@ -799,13 +931,15 @@ class QuickTest(_Base):
         except WinIOError as e:
             self.io_error(e)
             raise
-        bin_path, json_path = _backup_paths(self.run_id)
+        bin_path = json_path = None
         buf = exp = backup = None
         pos: list[int] = []
         unreadable: set[int] = set()
         changed = False           # True once any test write may have reached the card
         try:
-            buf, exp = AlignedBuffer(self.size), AlignedBuffer(self.size)
+            bin_path, json_path = _backup_paths(self.run_id)
+            buf = AlignedBuffer(self.size)
+            exp = AlignedBuffer(self.size)
             length = vol.length
             pos = quick_positions(length, self.n, self.size)
             if len(pos) < 2:
@@ -821,14 +955,21 @@ class QuickTest(_Base):
             self.phase("Checking the card can be written to", 0)
             small = AlignedBuffer(SECT)
             try:
-                vol.read(small, pos[0], SECT)
-                vol.write(small, pos[0], SECT)
-            except WinIOError as e:
-                self.io_error(e)              # unplugged / write-protected raise their own errors
-                raise QuickTestBlocked(str(e)) from e
+                try:
+                    vol.read(small, pos[0], SECT)
+                except WinIOError as e:
+                    self.io_error(e)          # unplugged raises its own error
+                    raise RuntimeError(f"The card could not be read, so it was not tested. ({e})") from e
+                try:
+                    vol.write(small, pos[0], SECT)
+                except WinIOError as e:
+                    self.io_error(e)          # unplugged / write-protected raise their own errors
+                    if e.errno == ERROR_ACCESS_DENIED:
+                        raise QuickTestBlocked(str(e)) from e
+                    raise RuntimeError("The card refused a test write, so it was not tested. Nothing on it was "
+                                       f"changed. The card may be faulty or locked. ({e})") from e
             finally:
                 small.free()
-            boot = _boot_sha256(vol)
 
             # 1. save the original contents of every spot (kept on this PC until restored)
             self.phase("Saving the card's original data", self.n * self.size)
@@ -846,8 +987,9 @@ class QuickTest(_Base):
                     self.progress((i + 1) * self.size, self.n * self.size, t0)
                 f.flush()
                 os.fsync(f.fileno())
-            meta = {"letter": self.drive.letter, "serial": self.drive.serial, "length": length,
-                    "boot_sha256": boot, "bin_sha256": _sha256_file(bin_path), "positions": pos,
+            meta = {"version": BACKUP_VERSION, "letter": self.drive.letter, "serial": self.drive.serial,
+                    "label": self.drive.label, "volume_serial": self.drive.volume_serial,
+                    "length": length, "bin_sha256": _sha256_file(bin_path), "positions": pos,
                     "skip": sorted(unreadable), "sample_size": self.size,
                     "created": datetime.now().isoformat(timespec="seconds")}
             _write_json_atomic(json_path, meta)
@@ -871,6 +1013,11 @@ class QuickTest(_Base):
                     vol.write(buf, p, self.size)
                 except WinIOError as e:
                     self.io_error(e)
+                    if e.errno == ERROR_ACCESS_DENIED:
+                        # Blocked (security software), not a fault of the card: no verdict.
+                        raise RuntimeError("Windows stopped letting the app write to the card part-way through "
+                                           "the test, so it was stopped without a result. "
+                                           + SECURITY_ADVICE) from e
                     res.write_errors += 1
                     write_failed.add(i)          # may still be partly written: restored like the rest
                     if res.write_errors == 1:
@@ -959,12 +1106,15 @@ class QuickTest(_Base):
             if restored:              # restored, or nothing was ever written: the backup isn't needed
                 for p in (bin_path, json_path):
                     try:
-                        os.remove(p)
+                        if p:
+                            os.remove(p)
                     except OSError:
                         pass
             else:
-                res.notes.append("The card's original data is saved on this PC; the app will offer to put it "
-                                 "back the next time it starts.")
+                res.backup_kept = True
+                res.notes.insert(0, "Some of the card's original data could not be put back. It is saved on "
+                                    "this PC, and the app offers to put it back (also the next time it starts). "
+                                    "Don't use the card until then.")
             for b in (buf, exp):
                 if b:
                     b.free()
@@ -1053,4 +1203,5 @@ class QuickTest(_Base):
         if res.restore_problems or refused:
             res.notes.append(f"{max(res.restore_problems, refused)} spot(s) did not hold their original data "
                              "after restoring.")
-        return refused == 0
+        # Keep the saved data if any spot that works couldn't be confirmed: it may be needed again.
+        return refused == 0 and res.restore_problems == 0

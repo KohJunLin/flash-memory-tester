@@ -41,7 +41,7 @@ def fmt_time(sec: float) -> str:
 class App(tk.Tk):
     def __init__(self, args):
         super().__init__()
-        self.title(f"{APP_NAME}{' (Administrator)' if winio.is_admin() else ''}")
+        self.title(APP_NAME)
         self.configure(bg="#ffffff")
         self._set_icon()
         self._style()
@@ -151,7 +151,7 @@ class App(tk.Tk):
 
         # mode
         self._section(outer, "3.  Type of test")
-        self.quick_rb = ttk.Radiobutton(outer, text="Quick test: about 2–5 minutes" if QUICK_TEST_ENABLED else
+        self.quick_rb = ttk.Radiobutton(outer, text="Quick test: usually 1–5 minutes" if QUICK_TEST_ENABLED else
                                         "Quick test: not available in this version", value="quick",
                                         variable=self.mode, command=self._update_mode,
                                         state="normal" if QUICK_TEST_ENABLED else "disabled")
@@ -289,6 +289,10 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------ backups from interrupted quick tests
     def _check_backups(self):
+        """Offer to put back card data saved by interrupted quick tests, one at a time, newest first.
+        Restoring runs in the background so the window stays responsive."""
+        if self.busy():
+            return
         pending = engine.pending_backups()
         if pending and not QUICK_TEST_ENABLED:
             messagebox.showinfo(APP_NAME, "An earlier quick test was interrupted, and the card data it saved "
@@ -299,31 +303,67 @@ class App(tk.Tk):
             if not meta.get("_valid"):
                 # Old format (earlier versions) or damaged: never write it to a card.
                 if messagebox.askyesno(APP_NAME, "Saved card data from an interrupted quick test can’t be put back "
-                                       "(it is from an older version of the app, or incomplete).\n\n"
+                                       "(it is from an older version of the app, or damaged).\n\n"
                                        "Delete it? (Choose No to keep it in "
                                        f"{winio.app_data_folder()}.)", icon="warning"):
                     engine.discard_backup(meta)
                 continue
             when = str(meta.get("created", "")).replace("T", " ")
+            label = str(meta.get("label") or "no label")[:40]
             ans = messagebox.askyesnocancel(
                 APP_NAME,
-                f"A quick test of drive {meta['letter']}: ({winio.fmt_gb(meta['length'])}) started {when} was "
-                "interrupted before the card’s original data was put back.\n\n"
-                "Yes: put the original data back now (insert the same card first; the app checks it is the same one).\n"
-                "No: discard the saved data (only if you have since reformatted the card).\n"
+                f"A quick test of the card in drive {meta['letter']}: ({label}, {winio.fmt_gb(meta['length'])}) "
+                f"started {when} was stopped before all of the card’s original data was put back.\n\n"
+                "Yes: put it back now. Insert that card first. Only spots that still hold the test’s data are "
+                "changed, so nothing else on the card is overwritten.\n"
+                "No: delete the saved data (only if you have reformatted the card, or don’t need its files).\n"
                 "Cancel: ask again next time.", icon="warning")
             if ans is None:
                 continue
             if ans is False:
                 engine.discard_backup(meta)
                 continue
-            try:
-                ok, msg = engine.restore_backup(meta)
-            except Exception as e:  # noqa: BLE001
-                ok, msg = False, str(e)
-            (messagebox.showinfo if ok else messagebox.showerror)(APP_NAME, msg)
+            self._start_restore(meta)
+            return                          # the rest are offered when this one has finished
         if pending:
             self.refresh_drives()
+
+    def _start_restore(self, meta):
+        def emit(kind, **data):
+            self.events.put((kind, data))
+
+        def work():
+            try:
+                ok, msg = engine.restore_backup(
+                    meta, progress=lambda k, n: emit("log", text=f"Putting back spot {k} of {n}…"))
+            except Exception as e:  # noqa: BLE001
+                ok, msg = False, str(e)
+            emit("restored", ok=ok, msg=msg)
+
+        self._set_inputs(False)
+        self.cancel_btn.config(state="disabled")
+        self._on_phase(f"Putting the original data back on {meta['letter']}:", 0)
+        self.worker = threading.Thread(target=work, daemon=True)
+        self.worker.start()
+
+    def _on_restored(self, ok, msg):
+        self.worker = None
+        self.bar.stop()
+        self._set_inputs(True)
+        self.phase_lbl.config(text="Ready.")
+        self.detail_lbl.config(text="")
+        (messagebox.showinfo if ok else messagebox.showerror)(APP_NAME, msg)
+        if self.closing:
+            self.destroy()
+            return
+        if ok:
+            self._check_backups()           # any others
+        else:
+            self.refresh_drives()
+
+    def _pending_for(self, letter: str) -> bool:
+        return any(m.get("_valid") and str(m.get("letter", "")).upper() == letter.upper()
+                   for m in engine.pending_backups())
 
     # ------------------------------------------------------------ running
     def busy(self) -> bool:
@@ -363,6 +403,11 @@ class App(tk.Tk):
         mode = self.mode.get()
 
         if mode == "quick" and not QUICK_TEST_ENABLED:
+            return
+        if QUICK_TEST_ENABLED and self._pending_for(d.letter):
+            messagebox.showwarning(APP_NAME, f"Original data saved by an earlier quick test of {d.letter}: hasn’t "
+                                             "been put back yet. Put it back (or delete it) before testing again.")
+            self._check_backups()
             return
 
         # confirmation
@@ -506,6 +551,14 @@ class App(tk.Tk):
             self.verdict_lbl.config(text=text, foreground=VERDICT_COLORS[kind])
             if kind == "error" and result.fatal_error:
                 messagebox.showwarning(APP_NAME, f"The test could not run.\n\n{result.fatal_error}")
+        if getattr(result, "backup_kept", False):
+            self.verdict_lbl.config(text="Some of the card’s original data could not be put back yet.",
+                                    foreground=VERDICT_COLORS["error"])
+            messagebox.showwarning(APP_NAME, "Some of the card’s original data could not be put back, so it is "
+                                             "still saved on this PC. Don’t use or reformat the card yet.\n\n"
+                                             "The app will now offer to put it back. If that fails too, see the "
+                                             "report for why, fix that, and restart the app to try again.")
+            self.after(200, self._check_backups)
         self.phase_lbl.config(text="Finished." if result.completed else "Stopped.")
         self.detail_lbl.config(text=f"Report saved to {path}" if path else f"The report could not be created: {error}")
         if path:
@@ -578,7 +631,27 @@ def main(argv=None):
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("FlashMemoryTester")
     except Exception:
         pass
+    if winio.is_admin():
+        # Nothing here needs administrator rights, and running elevated would let other programs
+        # steer an elevated process through the user's own folders.
+        _alert("Please start Flash Memory Tester normally, not as administrator. "
+               "It doesn't need administrator rights.")
+        return
+    # One copy at a time: two copies could test the same card, or handle each other's saved card data.
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    mutex = k32.CreateMutexW(None, False, r"Local\FlashMemoryTester-single-instance")
+    if mutex and ctypes.get_last_error() == 183:          # ERROR_ALREADY_EXISTS
+        _alert("Flash Memory Tester is already open. Use the window that is already running.")
+        return
     App(args).mainloop()
+
+
+def _alert(text: str) -> None:
+    root = tk.Tk()
+    root.withdraw()
+    messagebox.showwarning(APP_NAME, text, parent=root)
+    root.destroy()
 
 
 if __name__ == "__main__":

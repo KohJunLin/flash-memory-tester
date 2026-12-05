@@ -8,7 +8,7 @@ $py = ".\.venv\Scripts\python.exe"
 & $py -m pip install --quiet --disable-pip-version-check pyinstaller==6.22.3
 if (-not (Test-Path assets\icon.ico)) { & $py tools\make_icon.py }
 
-& $py -m PyInstaller --noconfirm --clean --onefile --windowed `
+& $py -m PyInstaller --noconfirm --clean --onefile --windowed --noupx `
     --name FlashMemoryTester `
     --icon assets\icon.ico `
     --add-data "assets;assets" `

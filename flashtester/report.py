@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import pathlib
 import re
 import shutil
 import subprocess
@@ -498,7 +499,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                  "rest of the card was not checked. This is not counted against the card.")
     if quick and r.get("unreadable_samples"):
         f.append(f"<b>{r['unreadable_samples']} spot(s) could not be read at all</b>, so no test data was written there.")
-    for note in r.get("notes", [])[:2]:
+    for note in r.get("notes", [])[:6]:
         f.append(esc(note))
     if kind == "fake" and not quick and a["has_existing"] and r["aliased_sectors"] == 0:
         f.append("<b>Your existing files may already be damaged</b> if any of them were saved beyond the real "
@@ -657,21 +658,21 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
 
 # ----------------------------------------------------------------- pdf
 def find_edge() -> str | None:
-    for base in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")):
+    # Only the system-wide install: never a copy found in a user-writable folder or on PATH.
+    for base in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles")):
         if base:
             p = os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe")
             if os.path.isfile(p):
                 return p
-    return shutil.which("msedge")
+    return None
 
 
 def html_to_pdf(html_path: str, pdf_path: str) -> bool:
     edge = find_edge()
     if not edge:
         return False
-    uri = "file:///" + os.path.abspath(html_path).replace("\\", "/").replace(" ", "%20")
-    # Edge is only run with its sandbox on. Run as administrator it prints nothing; the app then
-    # keeps the HTML report (the app itself no longer needs administrator rights).
+    uri = pathlib.Path(os.path.abspath(html_path)).as_uri()
+    # Edge is only run with its sandbox on (the app refuses to run as administrator).
     profile = tempfile.mkdtemp(prefix="fmt-edge-")
     try:
         if os.path.exists(pdf_path):
@@ -711,8 +712,8 @@ def save_report(result: dict, brand: str = "", claimed_gb: float | None = None,
         json.dump({"brand": brand, "claimed_gb": claimed_gb, "verdict": a["label"], "result": result}, f, indent=1)
 
     page = build_html(result, brand, claimed_gb)
-    tmp_html = os.path.join(tempfile.gettempdir(), f"fmt-report-{os.getpid()}.html")
-    with open(tmp_html, "w", encoding="utf-8") as f:
+    fd, tmp_html = tempfile.mkstemp(prefix="fmt-report-", suffix=".html")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(page)
     pdf = os.path.join(folder, name + ".pdf")
     if html_to_pdf(tmp_html, pdf):

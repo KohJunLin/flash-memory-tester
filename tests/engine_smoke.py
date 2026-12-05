@@ -45,13 +45,22 @@ def old_content(x, n):
     return b"".join(struct.pack("<QQ", 0xDEAD, s) * 256 for s in range(x // 4096, (x + n) // 4096))
 
 
-def run_full(folder, behaviour, cancel_at=None, existing=0, wipe=False, swap=False, **kw):
+def make_junction(link, target):
+    import subprocess
+    os.makedirs(target, exist_ok=True)
+    link, target = os.path.abspath(link), os.path.abspath(target)
+    subprocess.run(["cmd", "/c", "mklink", "/J", link, target], check=True, stdout=subprocess.DEVNULL)
+
+
+def run_full(folder, behaviour, cancel_at=None, existing=0, wipe=False, swap=False, links=(), **kw):
     """behaviour: healthy | discard | wrap | disconnect | unopenable | readonly.
     wipe: tick 'delete all files first'; swap: a different card is in the drive by the time it starts."""
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder)
     with open(os.path.join(folder, "photo.jpg"), "w") as f:
         f.write("existing file")
+    for name, target in links:                  # a hostile card: links pointing at the PC
+        make_junction(os.path.join(folder, name), target)
     sim = make_sim_drive(folder, FULL_TOTAL, existing)
     other = dataclasses.replace(sim, volume_serial=sim.volume_serial + 1)
     gone = {"v": False}
@@ -107,6 +116,25 @@ def run_full(folder, behaviour, cancel_at=None, existing=0, wipe=False, swap=Fal
     a = report.analyse(r.to_dict(), 32)
     left = os.listdir(folder)
     return r, a, left
+
+
+def link_suite(base):
+    print("Links on the card")
+    folder = os.path.join(base, "full")
+    victim = os.path.join(base, "victim")
+    shutil.rmtree(victim, ignore_errors=True)
+    os.makedirs(victim)
+    with open(os.path.join(victim, "keep.txt"), "w") as f:
+        f.write("PC file")
+    r, a, left = run_full(folder, "healthy", links=[(engine.TEST_DIR, victim)])
+    check("test folder linked to the PC: nothing written there", os.listdir(victim) == ["keep.txt"],
+          os.listdir(victim))
+    check("test folder linked to the PC: link removed, test still runs", a["kind"] == "pass" and
+          not os.path.lexists(os.path.join(folder, engine.TEST_DIR)), f"{a['kind']} {r.fatal_error}")
+    r, a, left = run_full(folder, "healthy", wipe=True, links=[("photos", victim)])
+    check("delete-all with a linked folder: PC files untouched", os.listdir(victim) == ["keep.txt"],
+          os.listdir(victim))
+    check("delete-all with a linked folder: link removed", "photos" not in left, left)
 
 
 def full_suite(base):
@@ -166,6 +194,9 @@ def full_suite(base):
 
 
 # =================================================================== quick test
+class Killed(BaseException):
+    """Stands in for the app being killed or the power failing."""
+
 class SimVolume:
     """In-memory card. phys() decides where a logical address really goes."""
 
@@ -176,7 +207,9 @@ class SimVolume:
         self.gone = False
         self.disconnect_after_reads = None
         self.deny_after_writes = None
+        self.kill_after_writes = None
         self.reads = 0
+        self.closed = 0
 
     @staticmethod
     def original(phys_sector):
@@ -216,6 +249,8 @@ class SimVolume:
         if self.behaviour == "readonly":
             return                   # reports success, stores nothing
         self.writes = getattr(self, "writes", 0) + 1
+        if self.kill_after_writes and self.writes > self.kill_after_writes:
+            raise Killed()                   # the app is killed: nothing after this runs
         if self.behaviour == "denied" or (self.deny_after_writes and self.writes > self.deny_after_writes):
             raise WinIOError(5, "Write failed (Windows error 5: Access is denied.)")
         data = bytes(buf.view[:n])
@@ -227,16 +262,17 @@ class SimVolume:
         return not self.gone
 
     def close(self):
-        pass
+        self.closed += 1
 
     def damaged_sectors(self):
         return [p for p, v in self.store.items() if v != self.original(p)]
 
 
-def run_quick(base, dev, cancel_phase=None):
+def run_quick(base, dev, cancel_phase=None, keep_folder=False):
     folder = os.path.join(base, "appdata")
-    shutil.rmtree(folder, ignore_errors=True)
-    os.makedirs(folder)
+    if not keep_folder:
+        shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder, exist_ok=True)
     engine.winio.app_data_folder = lambda: folder
     engine.winio.is_testable_removable = lambda letter: letter == "Z"
     engine.winio.app_drive_letters = lambda: {"C"}
@@ -251,7 +287,10 @@ def run_quick(base, dev, cancel_phase=None):
     def emit(kind, **d):
         if cancel_phase and kind == "phase" and d["name"].startswith(cancel_phase):
             cancel.set()
-    r = engine.QuickTest(drive, emit, cancel).run()
+    try:
+        r = engine.QuickTest(drive, emit, cancel).run()
+    except Killed:
+        return None, None, engine.pending_backups()
     a = report.analyse(r.to_dict(), 8)
     report.build_html(r.to_dict(), "Sim", 8)          # must render without errors
     return r, a, engine.pending_backups()
@@ -292,7 +331,9 @@ def quick_suite(base):
     dev.deny_after_writes = 256 + 10                  # test writes succeed, restore fails after 10 spots
     r, a, pend = run_quick(base, dev)
     check("restore refused: backup kept for later", len(pend) == 1, len(pend))
-    check("restore refused: note says data is kept", any("saved on this PC" in n for n in r.notes), r.notes)
+    check("restore refused: note says data is kept", any("saved on" in n for n in r.notes), r.notes)
+    check("restore refused: result flags it for the app", r.backup_kept)
+    check("restore refused: note is in the report", "saved on this PC" in report.build_html(r.to_dict(), "Sim", 8))
     if pend:
         meta = pend[0]
         check("restore refused: backup is valid", meta["_valid"])
@@ -304,6 +345,54 @@ def quick_suite(base):
         check("restore refused: backup removed after restore", engine.pending_backups() == [])
 
     backup_safety_suite(base, L)
+
+    dev = SimVolume(L)
+    dev.deny_after_writes = 1 + 200                   # security software steps in part-way through
+    r, a, pend = run_quick(base, dev)
+    check("writes blocked part-way: no verdict (not 'fake')", a["kind"] == "error", f"{a['kind']} {r.fatal_error}")
+    check("writes blocked part-way: backup kept", len(pend) == 1 and r.backup_kept, len(pend))
+    if pend:
+        dev.deny_after_writes = None
+        ok, msg = engine.restore_backup(pend[0])
+        check("writes blocked part-way: later restore puts data back", ok and not dev.damaged_sectors(), msg)
+
+    dev = SimVolume(L)
+    dev.kill_after_writes = 1 + 50                    # killed in the middle of writing
+    r, a, pend = run_quick(base, dev)
+    check("killed mid-test: valid backup on disk", len(pend) == 1 and pend[0]["_valid"], pend)
+    if pend:
+        dev.kill_after_writes = None
+        ok, msg = engine.restore_backup(pend[0])
+        check("killed mid-test: restore puts data back", ok and not dev.damaged_sectors(), msg)
+
+    dev = SimVolume(L)
+    real_folder = engine.winio.app_data_folder
+
+    def broken_folder():
+        raise OSError(13, "Access is denied")
+    engine.winio.app_data_folder = broken_folder
+    orig_run_quick_folder = run_quick.__defaults__
+    try:
+        drive = winio.DriveInfo(letter="Z", label="SIM", filesystem="exFAT", total=L, free=L,
+                                disk_size=L + MiB, partition_length=L, serial="SIM")
+        engine.winio.get_drive_info = lambda letter: drive
+        engine._LockedVolume = lambda letter: dev
+        r = engine.QuickTest(drive, lambda *a_, **k: None, threading.Event()).run()
+    finally:
+        engine.winio.app_data_folder = real_folder
+    check("error right after locking: card unlocked, untouched", dev.closed == 1 and not dev.store and
+          r.fatal_error, f"closed={dev.closed} err={r.fatal_error}")
+
+    W = 9_014_124_544                                  # a test spot straddles the wrap point: sector 0 is hit
+    dev = SimVolume(W, "wrap", capacity=2 * GiB)
+    dev.disconnect_after_reads = 1 + 256 + 5
+    r, a, pend = run_quick(base, dev)
+    check("wrap onto the first sector, interrupted: backup kept", len(pend) == 1, len(pend))
+    if pend:
+        dev.gone, dev.disconnect_after_reads = False, None
+        ok, msg = engine.restore_backup(pend[0])
+        check("wrap onto the first sector: later restore puts data back", ok and not dev.damaged_sectors(),
+              f"{msg} damaged={len(dev.damaged_sectors())}")
 
     dev = SimVolume(L, "wrap", capacity=2 * GiB)
     r, a, pend = run_quick(base, dev)
@@ -385,17 +474,52 @@ def backup_safety_suite(base, L):
     check("backup pointing at the system drive refused", not ok and dev.store == before, msg)
 
     dev, meta = kept_backup(base, L)
-    dev.store[0] = b"" * 4096                             # a different card (other boot sector)
+    other = SimVolume(L)                                     # an untested card of the same size
+    other.original = lambda ps: struct.pack("<QQ", 0xBEEF, ps) * 256      # with its own, different data
+    engine._LockedVolume = lambda letter: other
+    ok, msg = engine.restore_backup(engine.pending_backups()[0])
+    check("restore onto an untested card: nothing written", not ok and not other.store, msg)
+    check("untested card: backup kept", len(engine.pending_backups()) == 1)
+    engine._LockedVolume = lambda letter: dev
+
+    m = engine.pending_backups()[0]
+    used = m["positions"][5] // 4096                         # the card was used after the test
+    dev.store[used] = b"\x07" * 4096
+    ok, msg = engine.restore_backup(m)
+    check("card used since: new data kept, rest restored", ok and dev.store[used] == b"\x07" * 4096 and
+          dev.damaged_sectors() == [used], f"{msg} damaged={dev.damaged_sectors()[:3]}")
+
+    dev, meta = kept_backup(base, L)
+    for i, p_ in enumerate(meta["positions"]):               # reformatted: nothing of the test is left
+        for s_ in range(p_ // 4096, (p_ + engine.QUICK_SAMPLE_SIZE) // 4096):
+            dev.store[s_] = b"\x09" * 4096
     before = dict(dev.store)
     ok, msg = engine.restore_backup(engine.pending_backups()[0])
-    check("restore onto a different card refused", not ok and "not the one" in msg and dev.store == before, msg)
-    check("different card: backup kept", len(engine.pending_backups()) == 1)
+    check("card reformatted since: nothing written, backup kept", not ok and dev.store == before and
+          len(engine.pending_backups()) == 1, msg)
+
+    raw = json.load(open(meta["_json"], encoding="utf-8"))   # an old-format backup (v1.1.0 and earlier)
+    raw.pop("version")
+    json.dump(raw, open(meta["_json"], "w", encoding="utf-8"))
+    check("old-format backup is not used", not engine.pending_backups()[0]["_valid"])
+
+    deep = os.path.join(engine.winio.app_data_folder(), engine.BACKUP_PREFIX + "00000000000000aa.json")
+    open(deep, "w").write("[" * 100000)
+    try:
+        pend = engine.pending_backups()
+        check("deeply nested details file: no crash, not used",
+              any(m_["_json"] == deep and not m_["_valid"] for m_ in pend))
+    except RecursionError:
+        check("deeply nested details file: no crash, not used", False, "RecursionError")
+    os.remove(deep)
 
     folder = engine.winio.app_data_folder()
     orphan = os.path.join(folder, engine.BACKUP_PREFIX + "0123456789abcdef.bin")
+    tmp = os.path.join(folder, engine.BACKUP_PREFIX + "0123456789abcdef.json.tmp")
     open(orphan, "wb").write(b"x" * 100)
+    open(tmp, "w").write("{")
     engine.pending_backups()
-    check("unfinished backup (data file only) cleaned up", not os.path.exists(orphan))
+    check("unfinished backup (data file only) cleaned up", not os.path.exists(orphan) and not os.path.exists(tmp))
 
 
 def small_card_suite(base):
@@ -443,6 +567,9 @@ if __name__ == "__main__":
     originals = {k: getattr(winio, k) for k in ("get_drive_info", "device_present", "is_testable_removable", "app_drive_letters", "app_data_folder")}
     try:
         full_suite(work)
+        for k, v in originals.items():
+            setattr(winio, k, v)
+        link_suite(work)
         for k, v in originals.items():
             setattr(winio, k, v)
         quick_suite(work)
