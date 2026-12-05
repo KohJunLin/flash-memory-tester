@@ -163,6 +163,7 @@ class SimVolume:
         self.store = {}              # physical sector -> bytes
         self.gone = False
         self.disconnect_after_reads = None
+        self.deny_after_writes = None
         self.reads = 0
 
     @staticmethod
@@ -202,6 +203,9 @@ class SimVolume:
             raise WinIOError(19, "The media is write protected")
         if self.behaviour == "readonly":
             return                   # reports success, stores nothing
+        self.writes = getattr(self, "writes", 0) + 1
+        if self.behaviour == "denied" or (self.deny_after_writes and self.writes > self.deny_after_writes):
+            raise WinIOError(5, "Write failed (Windows error 5: Access is denied.)")
         data = bytes(buf.view[:n])
         for k, s in enumerate(range(pos // 4096, (pos + n) // 4096)):
             if not self.beyond(s):
@@ -261,6 +265,22 @@ def quick_suite(base):
     check("read-only card: 'not saving', writes ignored", a["kind"] == "not_saving" and r.writes_ignored,
           f"{a['kind']} unchanged={r.unchanged_sectors} bad={r.bad_bytes // 4096}")
     check("read-only card: no backup left behind", pend == [], len(pend))
+
+    dev = SimVolume(L, "denied")                      # Windows refuses raw writes (seen on a real PC)
+    r, a, pend = run_quick(base, dev)
+    check("writes refused: test error, no verdict", a["kind"] == "error" and "refused" in (r.fatal_error or ""),
+          f"{a['kind']} err={r.fatal_error}")
+    check("writes refused: not called read-only", not r.writes_ignored)
+    check("writes refused: no backup left behind", pend == [], len(pend))
+
+    dev = SimVolume(L)
+    dev.deny_after_writes = 256 + 10                  # test writes succeed, restore fails after 10 spots
+    r, a, pend = run_quick(base, dev)
+    check("restore refused: backup kept for later", len(pend) == 1, len(pend))
+    if pend:
+        dev.deny_after_writes = None
+        ok, msg = engine.restore_backup(pend[0])
+        check("restore refused: later restore puts data back", ok and not dev.damaged_sectors(), msg)
 
     dev = SimVolume(L, "wrap", capacity=2 * GiB)
     r, a, pend = run_quick(base, dev)

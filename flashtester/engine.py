@@ -656,6 +656,8 @@ class QuickTest(_Base):
         pos: list[int] = []
         unreadable: set[int] = set()
         backup = None
+        write_failed: set[int] = set()   # spots whose test write was refused (they still hold their original data)
+        restore_tried = False
         try:
             length = vol.length
             start = min(2**20, length // 64)
@@ -696,7 +698,6 @@ class QuickTest(_Base):
             self.phase("Writing test data", self.n * self.size)
             t0 = time.time()
             written = 0
-            write_failed = set()
             for i, p in enumerate(pos):
                 if self.cancel.is_set():
                     res.cancelled = True
@@ -713,11 +714,19 @@ class QuickTest(_Base):
                     self.io_error(e)
                     res.write_errors += 1
                     write_failed.add(i)
+                    if res.write_errors == 1:
+                        res.notes.append(f"First write error: {e}")
                 written += self.size
                 self._mark(i, "written")
                 self.progress(written, self.n * self.size, t0)
             res.write_seconds = time.time() - t0
-            res.write_speed = written / res.write_seconds if res.write_seconds else 0
+            res.write_speed = (written - len(write_failed) * self.size) / res.write_seconds if res.write_seconds else 0
+            attempted = [i for i in range(self.n) if i not in unreadable]
+            if attempted and not res.cancelled and all(i in write_failed for i in attempted):
+                # Not one write was accepted: that says nothing about the card's memory.
+                restore_needed = False
+                raise RuntimeError("Windows refused every write to the card, so it could not be tested. "
+                                   + res.notes[-1].replace("First write error: ", "Details: "))
 
             # 3. read every spot back
             if not res.cancelled:
@@ -741,7 +750,7 @@ class QuickTest(_Base):
                             pat.fill(exp, p, self.size)
                             got = bytes(buf.view)
                             bad = pat.compare(got, bytes(exp.view), p, res)
-                            if bad:
+                            if bad and i not in write_failed:   # a refused write isn't an ignored one
                                 backup.seek(i * self.size)
                                 self._count_unchanged(got, backup.read(self.size), bytes(exp.view))
                         except WinIOError as e:
@@ -784,18 +793,20 @@ class QuickTest(_Base):
 
             # 5. put the original data back
             if restore_needed:
-                self._restore(vol, pos, bin_path, buf, exp, unreadable)
-                restore_needed = False
+                restore_tried = True
+                restore_needed = not self._restore(vol, pos, bin_path, buf, exp, unreadable, write_failed)
         finally:
             if backup:
                 backup.close()
-            if restore_needed:
+            if restore_needed and not restore_tried:
+                restore_tried = True
                 try:
-                    self._restore(vol, pos, bin_path, buf, exp, unreadable)
-                    restore_needed = False
+                    restore_needed = not self._restore(vol, pos, bin_path, buf, exp, unreadable, write_failed)
                 except Exception as e:  # noqa: BLE001
-                    res.notes.append(f"Original data could not be put back automatically ({e}). "
-                                     "It is saved on this PC and the app will offer to restore it next time.")
+                    res.notes.append(f"Original data could not be put back automatically ({e}).")
+            if restore_needed and restore_tried:
+                res.notes.append("The card's original data is saved on this PC; the app will offer to put it back "
+                                 "the next time it starts.")
             if not restore_needed:      # restored, or nothing was ever written: the backup isn't needed
                 for p in (bin_path, json_path):
                     try:
@@ -864,15 +875,18 @@ class QuickTest(_Base):
                 self._mark(i, "bad")
                 res.bad_bytes += self.size
 
-    def _restore(self, vol, pos, bin_path, buf, exp, unreadable):
+    def _restore(self, vol, pos, bin_path, buf, exp, unreadable, write_failed) -> bool:
+        """Write the saved original data back. Returns False if any spot that was overwritten could
+        not be written back, in which case the backup must be kept."""
         res = self.res
         res.restore_problems = 0
+        refused = 0
         self.phase("Restoring the card's original data", len(pos) * self.size)
         t0 = time.time()
         with open(bin_path, "rb") as f:
             for i, p in enumerate(pos):
                 original = f.read(self.size)
-                if i in unreadable:
+                if i in unreadable or i in write_failed:   # never overwritten: nothing to put back
                     continue
                 buf.view[:] = original
                 try:
@@ -884,6 +898,8 @@ class QuickTest(_Base):
                 except WinIOError as e:
                     self.io_error(e)               # a disconnect aborts; the backup is kept
                     res.restore_problems += 1
+                    refused += 1
                 self.progress((i + 1) * self.size, len(pos) * self.size, t0)
         if res.restore_problems:
             res.notes.append(f"{res.restore_problems} spot(s) did not read back their original data after restoring.")
+        return refused == 0

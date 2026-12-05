@@ -82,17 +82,22 @@ What the app handles:
   another account's password, its backup and report go to that account's folders
   (`%LOCALAPPDATA%` and Documents), not yours.
 - **Report after a quick test** opens with administrator rights (it is opened by the elevated app).
+  Edge won't print PDFs as administrator, so the app prints them through a one-off scheduled task that
+  runs as you; if that is blocked, the report is saved as HTML.
 - **Two copies at once:** nothing stops you running two copies on the same card. Don't.
 - **Capacity field** takes GB only (type `1000` for a 1 TB card).
 - **Laptops:** the PC is kept awake, but closing the lid or running out of battery still stops the test.
   Plug in and leave the lid open.
-- **Managed PCs:** company policies that block removable-drive writes or raw disk access will make
-  tests fail or the quick test refuse to start.
+- **PCs that block raw disk writes:** the quick test writes directly to the card's sectors. Some PCs
+  refuse this ("Access is denied") even for administrators with the card locked, while ordinary file
+  writes still work. The quick test then stops with an error instead of a verdict, and the card is left
+  unchanged; use the full test. Company policies that block removable-drive writes affect both tests.
 - **Very large or fast cards:** the full test is limited by the card's write speed; a 256 GB card
   can take many hours.
 - The full test writes its data to a `FlashTester-testdata` folder on the card and removes it afterwards.
-- Real-hardware testing so far: the full test on one fake card and one failed read-only card. The
-  quick test has only been run against simulated cards.
+- Real-hardware testing so far: the full test on a fake card, a failed read-only card and a genuine
+  16 GB card (passed). The quick test has been run on one real card, on a PC that blocked its raw writes,
+  so its measuring and restoring have only been verified against simulated cards.
 
 ## Building
 

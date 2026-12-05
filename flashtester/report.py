@@ -662,23 +662,63 @@ def html_to_pdf(html_path: str, pdf_path: str) -> bool:
     if not edge:
         return False
     uri = "file:///" + os.path.abspath(html_path).replace("\\", "/").replace(" ", "%20")
-    for extra in ([], ["--no-sandbox"]):        # elevated processes may need --no-sandbox
+    ok = lambda: os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 1000
+    attempts = [[], ["--no-sandbox"]]
+    for extra in attempts + ([None] if winio.is_admin() else []):
         profile = tempfile.mkdtemp(prefix="fmt-edge-")
+        args = ["--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
+                f"--user-data-dir={profile}", "--no-pdf-header-footer", *(extra or []),
+                f"--print-to-pdf={pdf_path}", uri]
         try:
             if os.path.exists(pdf_path):
                 os.remove(pdf_path)
-            subprocess.run([edge, "--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
-                            f"--user-data-dir={profile}", "--no-pdf-header-footer", *extra,
-                            f"--print-to-pdf={pdf_path}", uri],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90,
-                           creationflags=0x08000000)
+            if extra is None:
+                # Edge silently prints nothing when run as administrator (seen after a quick test),
+                # so run it once more as the signed-in user, without elevation.
+                _run_unelevated(edge, args, ok, timeout=90)
+            else:
+                subprocess.run([edge, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90,
+                               creationflags=0x08000000)
         except (OSError, subprocess.TimeoutExpired):
             pass
         finally:
             shutil.rmtree(profile, ignore_errors=True)
-        if os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 1000:
+        if ok():
             return True
     return False
+
+
+def _run_unelevated(exe: str, args: list[str], done, timeout: float = 90) -> None:
+    """From an elevated process, run a program as the signed-in user at normal (limited) rights,
+    using a one-off scheduled task. Waits until done() is true or the timeout passes."""
+    import time
+    from xml.sax.saxutils import escape
+    user = f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')}".lstrip("\\")
+    name = f"FlashMemoryTester-PDF-{os.getpid()}"
+    xml = f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Principals><Principal id="u"><UserId>{escape(user)}</UserId><LogonType>InteractiveToken</LogonType>
+    <RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT5M</ExecutionTimeLimit><Hidden>true</Hidden></Settings>
+  <Actions Context="u"><Exec><Command>{escape(exe)}</Command>
+    <Arguments>{escape(subprocess.list2cmdline(args))}</Arguments></Exec></Actions>
+</Task>"""
+    fd, xml_path = tempfile.mkstemp(suffix=".xml", prefix="fmt-task-")
+    with os.fdopen(fd, "w", encoding="utf-16") as f:
+        f.write(xml)
+    quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
+    try:
+        if subprocess.run(["schtasks", "/create", "/tn", name, "/xml", xml_path, "/f"], **quiet).returncode:
+            return
+        subprocess.run(["schtasks", "/run", "/tn", name], **quiet)
+        end = time.time() + timeout
+        while time.time() < end and not done():
+            time.sleep(0.5)
+        time.sleep(1)                                   # let Edge finish closing the file
+    finally:
+        subprocess.run(["schtasks", "/delete", "/tn", name, "/f"], **quiet)
+        os.remove(xml_path)
 
 
 def reports_folder() -> str:
