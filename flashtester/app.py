@@ -15,6 +15,7 @@ from . import APP_NAME, __version__, engine, report, winio
 
 COLORS = {"untested": "#d5dbe3", "written": "#8fb3d9", "good": "#2f855a", "bad": "#c0392b", "partial": "#d69e2e"}
 VERDICT_COLORS = {"pass": "#2f855a", "partial_pass": "#b7791f", "fake": "#c0392b", "faulty": "#c0392b",
+                  "not_saving": "#c0392b",
                   "incomplete": "#b7791f", "error": "#b7791f"}
 ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
 
@@ -482,6 +483,8 @@ class App(tk.Tk):
                     "partial_pass": "Passed for the part tested, but only part of the card could be reached.",
                     "fake": f"Not genuine: only about {winio.fmt_gb(analysis.get('usable'), 1)} of the card actually works.",
                     "faulty": "Faulty: parts of the card do not store data reliably.",
+                    "not_saving": "Faulty: the card is not saving new data (it has likely locked itself read-only). "
+                                  "Copy off any files you need.",
                     "incomplete": ("Stopped: the card was disconnected during the test." if result.disconnected else
                                    "Test incomplete: see the report for what was checked."),
                     "error": f"The test could not run: {result.fatal_error}"}[kind]

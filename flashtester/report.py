@@ -80,6 +80,20 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
     period = r.get("alias_period")
     space = part_len or d.get("total") or reported
     a["wrap"] = bool(period) and r.get("aliased_sectors", 0) > 0 and period < space * 0.97
+    # Full test: files already on the card come before the free space that was tested.
+    existing = 0 if quick else r.get("existing_bytes", 0)
+    a["existing"] = existing
+    a["has_existing"] = existing > 0.01 * (d.get("total") or reported or 1)
+    # Nothing written was kept anywhere, not even at the start: a failed (usually read-only) card,
+    # not a fake (fakes store their first gigabytes correctly).
+    if quick:
+        checked = r.get("checked_samples", 0)
+        nothing_kept = checked >= 2 and r["bad_samples"] >= checked
+    else:
+        nothing_kept = tested > 0 and bad >= 0.99 * tested and (fb or 0) == 0
+    a["not_saving"] = (nothing_kept or r.get("writes_ignored", False)) and not a["wrap"]
+    # If existing files fill a fake card's real memory, its free space fails the same way.
+    a["could_be_full_fake"] = a["not_saving"] and existing > 0.25 * (d.get("total") or 1)
 
     if r.get("fatal_error") and not tested and not r.get("disconnected"):
         a.update(kind="error", label="Test could not run")
@@ -113,13 +127,17 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
         if fb is not None and tested:
             tail = tested - fb
             fake = bad >= 0.9 * tail and bad >= 0.01 * tested and fb < 0.97 * tested
-        a["usable"] = fb if fake else max(tested - bad, 0)
-        a["usable_text"] = gb(a["usable"])
+        # Test positions start at the free space, so add the space existing files occupy (approximate:
+        # file systems don't always put free space after the files).
+        a["usable"] = existing + fb if fake else max(tested - bad, 0)
+        a["usable_text"] = (f"≈ {gb(a['usable'], 1)}" if a["has_existing"] else gb(a["usable"]))
         a["failed"] = bad
 
     if r.get("cancelled") or r.get("disconnected") or (r.get("fatal_error") and tested):
         a.update(kind="incomplete", label="Test incomplete", fake_so_far=fake, bad_so_far=bad > 0,
                  nothing_checked=tested == 0)
+    elif a["not_saving"]:
+        a.update(kind="not_saving", label="Faulty (not saving data)", usable=0, usable_text=gb(0), failed=tested)
     elif fake:
         a.update(kind="fake", label="Not genuine (fake capacity)")
     elif bad or r["write_errors"] or r["read_errors"]:
@@ -220,7 +238,8 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     n = r.get("samples", 0)
 
     # ---------- verdict box
-    vclass = {"pass": "v-good", "fake": "v-bad", "faulty": "v-bad"}.get(kind, "v-warn")
+    vclass = {"pass": "v-good", "fake": "v-bad", "faulty": "v-bad", "not_saving": "v-bad"}.get(kind, "v-warn")
+    ignored = r.get("writes_ignored", False)
     if kind == "pass" and not quick:
         head = f"Passed. All {gb(tested)} of storage tested works correctly."
         summ = ("Every byte written to the card was read back exactly as written. No sign of fake capacity "
@@ -249,6 +268,19 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
             summ = (f"The card tells the computer it holds {gb(reported)}, but data saved beyond roughly "
                     f"{gb(a['usable'], dg)} is silently lost. This is the typical behaviour of a counterfeit "
                     "“fake-capacity” card: a smaller card set up to report a much larger size.")
+    elif kind == "not_saving":
+        head = "Faulty. The card is not saving new data."
+        if ignored:
+            same = ("exactly the same content as before the test" if quick else
+                    "the same content after two different writes, and it was neither")
+            summ = ("The card reported every write as successful, but reading the data back gave "
+                    f"{same}: the writes had no effect. This is how many memory cards behave after they "
+                    "fail. They lock themselves read-only to protect the files already on them, without telling the "
+                    "computer.")
+        else:
+            summ = ("None of the test data written to the card was kept, not even at the start of the space tested. "
+                    "A fake-capacity card normally stores its first few gigabytes correctly, so this points to a card "
+                    "that has failed and stopped saving data, often by locking itself read-only.")
     elif kind == "faulty":
         what = f"{r['bad_samples']} of {n} spots checked" if quick else f"{size(r['bad_bytes'])} of the {gb(tested)} tested"
         head = f"Faulty. {what} could not hold data reliably."
@@ -280,6 +312,12 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     if kind == "incomplete" and a.get("nothing_checked"):
         works, works_k = "—", "Checked and working"
         fails, fails_k = "—", "Checked and failing"
+    elif kind == "not_saving" and quick:
+        works, works_k = f"0/{checked}", "Spots that saved the test data"
+        fails, fails_k = f"{checked}", "Spots where the test data was lost"
+    elif kind == "not_saving":
+        works, works_k = gb(0), "Test data the card kept"
+        fails, fails_k = size(tested), "Test data written and lost (100%)"
     elif quick and kind in ("pass", "partial_pass"):
         works, works_k = f"{n}/{n}", "Spots that worked"
         fails, fails_k = "0", "Spots that failed"
@@ -289,6 +327,8 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     else:
         works = a.get("usable_text", "n/a")
         wp = f" ({pct(a['usable'], tested)})" if (a.get("usable") is not None and tested and not quick) else ""
+        if a["has_existing"] and kind == "fake":
+            wp = " (estimate)"
         works_k = f"Capacity that works{wp}"
         failed = a.get("failed") or 0
         fails = size(failed) if not quick else f"≈ {gb(failed, 1)}"
@@ -298,16 +338,25 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
             works_k = works_k.replace("Capacity that works", "Checked and working")
             fails_k = fails_k.replace("Capacity that fails", "Checked and failing")
     good_cls = "good" if works not in ("n/a", "—") and kind != "error" else ""
-    bad_cls = "bad" if kind in ("fake", "faulty") else ""
+    bad_cls = "bad" if kind in ("fake", "faulty", "not_saving") else ""
+    if kind == "not_saving":
+        good_cls = ""
 
     # ---------- what was tested
     planned = r.get("planned_bytes") or tested
-    if kind == "incomplete":
+    existing_txt = (f"; {gb(a['existing'])} was already taken by files on the card, which were not touched or tested"
+                    if a["has_existing"] else "")
+    if kind == "not_saving" and ignored and not quick:
+        covered = (f"a small test file was written twice with different data and read back each time. The test "
+                   f"then stopped early, because the card had kept neither and filling it would not change the "
+                   f"result (the card has {gb(planned)} of free space{existing_txt})")
+    elif kind == "incomplete":
         covered = f"{gb(tested)} was checked before the test stopped, out of {gb(planned)} planned"
     elif tested > 0.97 * (d.get("total") or 1):
         covered = f"{gb(tested)} was written and checked, which is all of the card except a small amount kept free for its file system"
     else:
-        covered = f"{gb(tested)} was written and checked (the card’s free space; {gb(d.get('total'))} in total)"
+        covered = (f"{gb(tested)} was written and checked (the card’s free space, out of {gb(d.get('total'))} in total"
+                   f"{existing_txt})")
     if quick:
         tested_html = f"""
   <p>The quick test checked {n} evenly spaced spots across the whole card, from the very start to the very
@@ -322,14 +371,17 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     <li><b>Duration:</b> {duration(r)}, including saving and restoring the original data.</li>
   </ul>"""
     else:
+        intro = ("The test first checks that the card saves data at all, then fills the card’s free space with test "
+                 "data and reads every byte back to check that the card stored it correctly." if ignored else
+                 "The test filled the card’s free space with test data, then read every byte back to check that the "
+                 "card had stored it correctly.")
         tested_html = f"""
-  <p>The test filled the card’s free space with test data, then read every byte back to check that the card
-  had stored it correctly. Each 4 KB block of test data carried a unique marker recording exactly where it was
+  <p>{intro} Each 4 KB block of test data carried a unique marker recording exactly where it was
   written, which makes it possible to tell real storage from storage that only pretends to exist.</p>
   <ul>
     <li><b>Amount covered:</b> {covered}.</li>
     <li><b>No shortcuts:</b> the computer’s memory cache was bypassed, so every read came from the card itself.</li>
-    <li><b>Duration:</b> {minutes(r['write_seconds'])} to write the data and {minutes(r['read_seconds'])} to read it back and compare.</li>
+    <li><b>Duration:</b> {duration(r) if ignored else f"{minutes(r['write_seconds'])} to write the data and {minutes(r['read_seconds'])} to read it back and compare"}.</li>
   </ul>"""
 
     # ---------- map
@@ -342,16 +394,30 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     if "p" in used: legend.append('<span><span class="sw c-p"></span>Some errors</span>')
     if "u" in used: legend.append('<span><span class="sw c-u"></span>Not tested</span>')
     marker = ""
+    axis_h = ""
     span_bytes = (d.get("partition_length") or d.get("total")) if quick else planned
     if (kind == "fake" or (kind == "incomplete" and a.get("fake_so_far"))) and a.get("usable") and span_bytes:
-        frac = a["usable"] / span_bytes
+        frac = (a["usable"] - a["existing"]) / span_bytes
         left = min(max(frac * 100 - 0.4, 0), 70)
-        marker = f'<span style="left:{left:.1f}%">↑ real storage ends here (≈ {gb(a["usable"], 2)})</span>'
+        # Too close to the start label: drop the marker to a second line.
+        low = left < (16 if a["has_existing"] else 10)
+        pos_css = f"left:{left:.1f}%" + (";top:4mm" if low else "")
+        text = (f"≈ {gb(a['usable'], 2)} from the start of the card" if a["has_existing"] else f"≈ {gb(a['usable'], 2)}")
+        marker = f'<span style="{pos_css}">↑ real storage ends here ({text})</span>'
+        axis_h = "8mm" if low else ""
     map_span = gb(span_bytes)
+    if a["has_existing"]:
+        map_intro = (f"The map shows the card’s free space, divided into 64 equal sections. It comes after the "
+                     f"{gb(a['existing'])} used by existing files, which is not shown")
+        axis_start = "Start of free space"
+    else:
+        map_intro = ("The map shows the card from start to end"
+                     + (" (each square stands for a group of the spots checked)" if quick else ", divided into 64 equal sections"))
+        axis_start = "Start of card"
     map_html = f"""
-  <p>The map shows the card from start to end{' (each square stands for a group of the spots checked)' if quick else ', divided into 64 equal sections'}.</p>
+  <p>{map_intro}.</p>
   <div class="cells">{cells_html}</div>
-  <div class="axis"><span style="left:0">Start of card</span>{marker}<span style="right:0">End ({map_span})</span></div>
+  <div class="axis"{f' style="height:{axis_h}"' if axis_h else ''}><span style="left:0">{axis_start}</span>{marker}<span style="right:0">End ({map_span}{' of free space' if a['has_existing'] else ''})</span></div>
   <div class="legend">{''.join(legend)}</div>"""
 
     # ---------- findings bullets
@@ -369,6 +435,26 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
             f.append("<b>Most of the test data was overwritten</b>, including data written near the start of the card, "
                      "because data written later landed on top of it. That is why the start of the map is red even "
                      "though the real memory is there.")
+    elif kind == "not_saving":
+        if quick:
+            f.append(f"<b>None of the {checked} spots kept the test data.</b>")
+            if ignored:
+                f.append("<b>Same content before and after.</b> At every spot, after test data was written over it, the "
+                         "card still returned exactly the data that was there before the test.")
+        elif ignored:
+            f.append("<b>Writes had no effect.</b> A test file was written twice with different data. Both times the "
+                     "card read back the same content, and it was neither set of test data.")
+        else:
+            f.append(f"<b>Nothing written was kept.</b> All {gb(tested)} of test data failed, starting at the very "
+                     "first block, with no working area at the start.")
+        if a["could_be_full_fake"]:
+            f.append(f"<b>One other possibility:</b> existing files already take up {gb(a['existing'])}. On a fake "
+                     "card whose real memory is already full of those files, the free space would fail the same way. "
+                     "Emptying the card and testing again would tell the two apart.")
+    elif kind == "fake" and not quick and a["has_existing"]:
+        f.append(f"<b>Existing files take up the first {gb(a['existing'])} or so</b> and were not tested. The test "
+                 f"data stored correctly for the next {gb(r['first_bad_offset'])}, so real storage ends at about "
+                 f"{gb(a['usable'], 1)} from the start of the card.")
     elif kind == "fake" and not quick:
         f.append(f"<b>The first {gb(a['usable'])} works.</b> Every block in this area read back exactly as written.")
         f.append(f"<b>Beyond that, {gb(r['bad_bytes'])} failed.</b> "
@@ -390,7 +476,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         f.append(f"<b>Errors were found in {'%d of %d spots' % (r['bad_samples'], n) if quick else size(r['bad_bytes']) + ' of data'}</b>, spread across the card rather than in one block at the end.")
     if r["write_errors"] or r["read_errors"]:
         f.append(f"<b>The card reported {r['write_errors']} write error(s) and {r['read_errors']} read error(s).</b>")
-    elif kind in ("fake", "faulty"):
+    elif kind in ("fake", "faulty", "not_saving"):
         f.append("<b>The card gave no warning.</b> Every write was reported as successful, so a camera, phone or "
                  "computer would have no way of knowing data was being lost.")
     if kind == "fake" and not quick and not a["wrap"]:
@@ -407,6 +493,9 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         f.append(f"<b>{r['unreadable_samples']} spot(s) could not be read at all</b>, so no test data was written there.")
     for note in r.get("notes", [])[:2]:
         f.append(esc(note))
+    if kind == "fake" and not quick and a["has_existing"] and r["aliased_sectors"] == 0:
+        f.append("<b>Your existing files may already be damaged</b> if any of them were saved beyond the real "
+                 "storage. Check that the important ones still open.")
     findings = "".join(f"<li>{x}</li>" for x in f)
 
     # ---------- what it means / next steps
@@ -428,6 +517,20 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                   "<b>Optionally, contact the brand’s customer support</b> with photos of the card and packaging; they can confirm whether it is genuine."),
                  "<b>Buy replacements from authorised retailers</b>, be wary of prices far below the usual market price, and test new cards before trusting them."]
         aside = "The card could be reformatted to use only its real capacity, but memory used in counterfeit cards is often low quality, so this is not recommended for anything important."
+    elif kind == "not_saving":
+        means = """
+  <p>The card has most likely reached the end of its life or developed a fault. Many cards respond to this by
+  becoming permanently read-only: files already on the card can still be read, but nothing new is saved. Deleting
+  files or formatting the card appears to work, but changes nothing: the files are back the next time the card is
+  inserted.</p>
+  <div class="callout"><b>The practical risk:</b> anything saved to this card, such as new photos, videos or files,
+  is lost, even though the camera, phone or computer shows it as saved. The files already on it can usually still
+  be copied off.</div>"""
+        steps = ["<b>Copy the files you need off the card now</b>, while they can still be read, and check the copies open.",
+                 "<b>Stop using the card.</b> Formatting or repair tools can’t make it save data again.",
+                 "<b>If it is under warranty, contact the seller or manufacturer</b> for a replacement, with this report as evidence."]
+        aside = ("To confirm it yourself: delete a file from the card, safely remove the card and insert it again. If the "
+                 "file is back, the card is read-only.")
     elif kind == "faulty":
         means = """
   <p>The card’s capacity looks real, but parts of its memory do not store data reliably. This usually means
@@ -482,8 +585,10 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
             ("Failed", f"{r['bad_bytes']:,} bytes" + (f" ({r['bad_samples']} spots)" if quick else ""))]
     wrap_txt = (f"Detected, repeats every {r['alias_period']:,} bytes" if a["wrap"] else
                 "Detected" if r["aliased_sectors"] else "None detected")
+    if a["has_existing"]:
+        left.insert(3, ("Used by existing files", f"{a['existing']:,} bytes"))
     right = [("Write / read errors", f"{r['write_errors']} / {r['read_errors']}"),
-             ("Wrap-around", wrap_txt),
+             ("Writes ignored", "Yes: content unchanged after writing") if ignored else ("Wrap-around", wrap_txt),
              ("Avg. write speed", mbps(r["write_speed"])),
              ("Avg. read speed", mbps(r["read_speed_good"] or r["read_speed"]) + (" (working area)" if r["read_speed_good"] and r["bad_bytes"] else "")),
              ("Device", esc(" ".join(x for x in (d.get("vendor"), d.get("product")) if x)) or "n/a")]
@@ -493,10 +598,12 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         method = ("The quick test follows the approach of tools such as ValiDrive. With administrator rights the card was "
                   "locked for exclusive use, the original data at each spot was saved to the computer, test data stamped with a unique "
                   "run identifier and its position was written to every spot, then all spots were read back directly (no cache) and "
-                  "compared byte for byte. Finally the original data was restored. Because it samples the card, a quick test can miss "
+                  "compared byte for byte, and against the saved original data to spot writes the card ignored. Finally "
+                  "the original data was restored. Because it samples the card, a quick test can miss "
                   "small faulty areas between spots; the full test checks everything.")
     else:
-        method = ("The full test follows the approach of established tools such as H2testw and F3. Every 4 KB block of test data was "
+        method = ("The full test follows the approach of established tools such as H2testw and F3. It first writes a small test file "
+                  "twice, with different data, to check the card saves anything at all. Every 4 KB block of test data was "
                   "stamped with a unique test-run identifier and its position, written to files filling the card’s free space, then "
                   "read back with the system cache disabled and compared byte for byte. A failed block carrying another block’s stamp "
                   "means data is being overwritten; one with no valid stamp means it was never stored. Speeds may be limited by the "

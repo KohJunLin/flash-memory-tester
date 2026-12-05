@@ -71,6 +71,27 @@ def disconnected():
                 fatal_error="The card was disconnected during the test, or the card reader stopped responding.")
 
 
+def read_only():
+    """The real 8 GB Strontium card: failed, read-only, 4.3 GB already used by files."""
+    d = dict(DRIVE, total=7901020160, free=3588784128, disk_size=7909408768, filesystem="FAT32")
+    cells = ["bad"] + ["untested"] * 127
+    return base(drive=d, finished="2026-12-04T13:00:20", tested_bytes=8 * 2**20, planned_bytes=3519021056,
+                existing_bytes=7901020160 - 3588784128, bad_bytes=8 * 2**20, first_bad_offset=0,
+                garbage_sectors=2048, writes_ignored=True, unchanged_sectors=2048, cells=cells,
+                write_speed=0, read_speed=0, read_speed_good=0, write_seconds=0, read_seconds=0)
+
+
+def fake_with_files():
+    """A 32 GB fake with 4 GiB real, 1.5 GB already used by files."""
+    existing = 1_500_000_000
+    tested = 31_900_000_000
+    fb = 4 * 2**30 - existing
+    cells = ["good" if (i + 1) * tested / 128 <= fb else "bad" for i in range(128)]
+    return base(drive=dict(DRIVE, free=tested + 64 * 2**20), tested_bytes=tested, planned_bytes=tested,
+                existing_bytes=existing, bad_bytes=tested - fb, first_bad_offset=fb,
+                garbage_sectors=(tested - fb) // 4096, cells=cells)
+
+
 if __name__ == "__main__":
     out = sys.argv[1]
     for name, r, brand, cap in [("fake", full_fake(), "Kingston Canvas Select Plus", 32),
@@ -79,6 +100,8 @@ if __name__ == "__main__":
                                 ("faulty", full_faulty(), "", None),
                                 ("wrap", full_wrap(), "NoName Ultra", 32),
                                 ("partial", partial_pass(), "Raspberry Pi card", 32),
-                                ("disconnected", disconnected(), "SanDisk Ultra", 32)]:
+                                ("disconnected", disconnected(), "SanDisk Ultra", 32),
+                                ("readonly", read_only(), "Strontium", 8),
+                                ("fakefiles", fake_with_files(), "NoName Extreme", 32)]:
         path, a = report.save_report(r, brand, cap, folder=out)
         print(name, a["kind"], path)

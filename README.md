@@ -56,6 +56,7 @@ another position** (wrap-around). The verdict is:
 | Passed for the part tested | No errors, but the partition covers less than 90% of the card, so the rest wasn't tested |
 | Not genuine (fake capacity) | Storage works up to a point, then (almost) everything above it fails, or the card wraps around and overwrites its own start |
 | Faulty | Errors scattered across the card |
+| Faulty (not saving data) | Nothing written was kept, not even at the start: the card has failed, usually by silently locking itself read-only |
 | Test incomplete | Cancelled, card disconnected, or interrupted; the report covers only what was actually checked |
 
 The PDF is printed by Microsoft Edge (built into Windows). If Edge is missing, the report is saved as HTML.
@@ -68,6 +69,12 @@ What the app handles:
 - **Wrap-around fakes**: the full test catches any wrap size; the quick test also probes for
   wrap-around at power-of-two sizes (the common kind).
 - **Card swapped after picking it**: drive details are re-read when you press Start.
+- **Failed cards that ignore writes** (read-only without reporting it): the full test first writes a small
+  file twice with different data; if both read back the same and neither is the test data, it stops within
+  seconds. The quick test compares failed spots with their saved original data.
+- **Cards that already hold files**: the full test can only use free space, so the report shows where that
+  starts and adds the space taken by files to the real-capacity estimate. If files fill most of the card, a
+  fake whose real memory is already full can look like a read-only card; the report says so.
 
 ## Known limitations
 
@@ -84,7 +91,8 @@ What the app handles:
 - **Very large or fast cards:** the full test is limited by the card's write speed; a 256 GB card
   can take many hours.
 - The full test writes its data to a `FlashTester-testdata` folder on the card and removes it afterwards.
-- The app has so far only been tested against simulated cards and one real fake card (full test).
+- Real-hardware testing so far: the full test on one fake card and one failed read-only card. The
+  quick test has only been run against simulated cards.
 
 ## Building
 
@@ -102,7 +110,7 @@ This creates `.venv`, installs PyInstaller and writes `dist\FlashMemoryTester.ex
 ```
 
 `engine_smoke` runs both tests against simulated cards (healthy, fake, wrap-around, unreadable spots,
-write-protected, disconnected, cancelled) and checks the quick test restores the original data.
+write-protected, read-only, disconnected, cancelled, already holding files) and checks the quick test restores the original data.
 `sample_reports` renders the report for each kind of result.
 
 ## Layout

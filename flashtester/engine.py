@@ -37,6 +37,7 @@ STAMP = struct.Struct("<8sQQ")
 TEST_DIR = "FlashTester-testdata"
 FULL_CHUNK = 4 * 1024 * 1024
 FILE_SIZE = 1024 * 1024 * 1024
+PROBE_SIZE = 2 * FULL_CHUNK
 MAP_CELLS = 128
 
 Event = Callable[..., None]
@@ -69,6 +70,9 @@ class TestResult:
     disconnected: bool = False
     fatal_error: str | None = None
     planned_bytes: int = 0                     # bytes the test set out to cover (the map's full width)
+    existing_bytes: int = 0                    # full mode: space already used by files when the test began
+    writes_ignored: bool = False               # the card returned unchanged content after being written
+    unchanged_sectors: int = 0                 # failed sectors that still held their pre-test content
     tested_bytes: int = 0                      # bytes actually read back and checked
     good_bytes: int = 0
     bad_bytes: int = 0
@@ -256,6 +260,7 @@ class FullTest(_Base):
             if fresh.write_protected:
                 raise WriteProtected()
             res.drive = asdict(fresh)
+            res.existing_bytes = max(fresh.total - fresh.free, 0)
             headroom = 64 * 2**20 if fresh.free > 2**30 else 4 * 2**20
             total = fresh.free - headroom
             total -= total % FULL_CHUNK
@@ -267,6 +272,8 @@ class FullTest(_Base):
             self.cell_size = total / MAP_CELLS
             self.emit("cells", cells=list(res.cells))
 
+            if self._writes_ignored():
+                return
             files = self._write(total)
             self._verify(files)
         finally:
@@ -283,6 +290,63 @@ class FullTest(_Base):
 
     def _cell(self, pos: int) -> int:
         return min(int(pos / self.cell_size), MAP_CELLS - 1)
+
+    def _writes_ignored(self) -> bool:
+        """Before filling the card, check it saves anything at all. Write a small file, read it
+        back; if that fails, write different data over the same file and read again. If both
+        reads return identical content that is neither test pattern, the writes had no effect:
+        the card has locked itself read-only without telling Windows. In that case the result
+        is recorded and True is returned, so the slow fill can be skipped."""
+        res = self.res
+        path = os.path.join(self.dir, "probe.dat")
+        buf = AlignedBuffer(FULL_CHUNK)
+        self.phase("Checking the card saves data", 0)
+        reads = []
+        try:
+            for attempt, rid in enumerate((self.run_id, self.run_id ^ 0x5A5A5A5A5A5A5A5A)):
+                pat = Pattern(rid, FULL_CHUNK)
+                expected = bytearray()
+                got = bytearray()
+                try:
+                    h = Handle(path, write=True, create=(attempt == 0))   # 2nd pass: same file, no truncation
+                    try:
+                        for off in range(0, PROBE_SIZE, FULL_CHUNK):
+                            pat.fill(buf, off, FULL_CHUNK)
+                            expected += buf.view
+                            h.write(buf, FULL_CHUNK)
+                    finally:
+                        h.close()
+                    h = Handle(path, write=False)
+                    try:
+                        for _ in range(0, PROBE_SIZE, FULL_CHUNK):
+                            h.read(buf, FULL_CHUNK)
+                            got += buf.view
+                    finally:
+                        h.close()
+                except WinIOError as e:
+                    self.io_error(e)
+                    return False              # errors are measured and reported by the main test
+                if got == expected:
+                    return False              # the card stores data here: run the normal test
+                reads.append((bytes(got), bytes(expected)))
+        finally:
+            buf.free()
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        (first, exp1), (second, exp2) = reads
+        if first != second or first == exp1 or second == exp2:
+            return False                      # content changed with each write: not read-only
+        sectors = PROBE_SIZE // SECT
+        res.writes_ignored = True
+        res.unchanged_sectors = sectors
+        res.tested_bytes = res.bad_bytes = PROBE_SIZE
+        res.garbage_sectors = sectors
+        res.first_bad_offset = 0
+        res.cells[0] = "bad"
+        self.emit("cell", index=0, status="bad")
+        return True
 
     def _write(self, total: int):
         res = self.res
@@ -591,6 +655,7 @@ class QuickTest(_Base):
         restore_needed = False
         pos: list[int] = []
         unreadable: set[int] = set()
+        backup = None
         try:
             length = vol.length
             start = min(2**20, length // 64)
@@ -660,6 +725,7 @@ class QuickTest(_Base):
                 t0 = time.time()
                 good_t, good_n = 0.0, 0
                 all_sectors = self.size // SECT
+                backup = open(bin_path, "rb")
                 for i, p in enumerate(pos):
                     if self.cancel.is_set():
                         res.cancelled = True
@@ -673,7 +739,11 @@ class QuickTest(_Base):
                         try:
                             vol.read(buf, p, self.size)
                             pat.fill(exp, p, self.size)
-                            bad = pat.compare(bytes(buf.view), bytes(exp.view), p, res)
+                            got = bytes(buf.view)
+                            bad = pat.compare(got, bytes(exp.view), p, res)
+                            if bad:
+                                backup.seek(i * self.size)
+                                self._count_unchanged(got, backup.read(self.size), bytes(exp.view))
                         except WinIOError as e:
                             self.io_error(e)
                             res.read_errors += 1
@@ -691,7 +761,13 @@ class QuickTest(_Base):
                         res.bad_bytes += bad * SECT
                         self._mark(i, "bad" if bad >= all_sectors * 0.98 else "partial")
                     self.progress((i + 1) * self.size, self.n * self.size, t0)
+                backup.close()
                 res.read_seconds = time.time() - t0
+                # Every spot still holds exactly what it held before the test: writes are being ignored.
+                bad_sectors = res.bad_bytes // SECT
+                if res.checked_samples and not good_n and bad_sectors and \
+                        res.unchanged_sectors >= 0.9 * bad_sectors:
+                    res.writes_ignored = True
                 res.read_speed = res.tested_bytes / res.read_seconds if res.read_seconds else 0
                 res.read_speed_good = good_n / good_t if good_t else 0
 
@@ -711,6 +787,8 @@ class QuickTest(_Base):
                 self._restore(vol, pos, bin_path, buf, exp, unreadable)
                 restore_needed = False
         finally:
+            if backup:
+                backup.close()
             if restore_needed:
                 try:
                     self._restore(vol, pos, bin_path, buf, exp, unreadable)
@@ -728,6 +806,12 @@ class QuickTest(_Base):
             exp.free()
             vol.close()
             self.vol = None
+
+    def _count_unchanged(self, got: bytes, original: bytes, expected: bytes):
+        for s in range(0, len(got), SECT):
+            g = got[s:s + SECT]
+            if g != expected[s:s + SECT] and g == original[s:s + SECT]:
+                self.res.unchanged_sectors += 1
 
     def _probe_wraparound(self, pos: list[int], unreadable: set[int], pat: Pattern):
         """Many fakes ignore the top address bits, so a write at position Y really lands at

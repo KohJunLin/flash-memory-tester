@@ -30,21 +30,26 @@ def check(name, cond, detail=""):
 FULL_TOTAL = 384 * MiB
 
 
-def make_sim_drive(folder, total):
+def make_sim_drive(folder, total, existing=0):
     class SimDrive(winio.DriveInfo):
         @property
         def root(self):
             return folder
-    return SimDrive(letter="Z", label="SIM", filesystem="exFAT", total=total + 4 * MiB, free=total + 4 * MiB,
-                    disk_size=total + 8 * MiB, partition_length=total + 4 * MiB, vendor="Simulated",
-                    product="Card", serial="SIM")
+    return SimDrive(letter="Z", label="SIM", filesystem="exFAT", total=total + 4 * MiB + existing,
+                    free=total + 4 * MiB, disk_size=total + 8 * MiB + existing,
+                    partition_length=total + 4 * MiB + existing, vendor="Simulated", product="Card", serial="SIM")
 
 
-def run_full(folder, behaviour, cancel_at=None, **kw):
-    """behaviour: healthy | discard | wrap | disconnect | unopenable"""
+def old_content(x, n):
+    """What a read-only card returns: whatever was stored there before, unaffected by writes."""
+    return b"".join(struct.pack("<QQ", 0xDEAD, s) * 256 for s in range(x // 4096, (x + n) // 4096))
+
+
+def run_full(folder, behaviour, cancel_at=None, existing=0, **kw):
+    """behaviour: healthy | discard | wrap | disconnect | unopenable | readonly"""
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder)
-    sim = make_sim_drive(folder, FULL_TOTAL)
+    sim = make_sim_drive(folder, FULL_TOTAL, existing)
     gone = {"v": False}
     engine.winio.get_drive_info = lambda letter: None if gone["v"] else sim
     engine.winio.device_present = lambda letter: not gone["v"]
@@ -54,11 +59,13 @@ def run_full(folder, behaviour, cancel_at=None, **kw):
 
     class FakeHandle(real_handle):
         def __init__(self, path, write, create=False, share=0):
-            idx = int(os.path.basename(path)[:4])
+            name = os.path.basename(path)
+            idx = int(name[:4]) if name[:4].isdigit() else 0     # probe.dat sits at the start of free space
             if behaviour == "unopenable" and not write and idx == 2:
                 raise WinIOError(2, "The system cannot find the file specified")
             super().__init__(path, write, create, share)
             self.base, self.pos = idx * engine.FILE_SIZE, 0
+            self.probe = not name[:4].isdigit()
 
         def read(self, buf, n):
             x = self.base + self.pos
@@ -68,8 +75,10 @@ def run_full(folder, behaviour, cancel_at=None, **kw):
             super().read(buf, n)
             if behaviour == "discard" and x >= kw["capacity"]:
                 buf.view[:n] = os.urandom(n)            # past the real capacity: junk
-            if behaviour == "wrap":
-                c = kw["capacity"]                      # logical x reads physical x mod c, which holds
+            if behaviour == "readonly":
+                buf.view[:n] = old_content(x, n)
+            if behaviour == "wrap" and not self.probe:   # the sim models the card after the fill, so the
+                c = kw["capacity"]                       # small probe written beforehand reads back fine                      # logical x reads physical x mod c, which holds
                 y = x + (FULL_TOTAL - 4 * MiB - x - 1) // c * c   # the last write that landed there
                 state["pat"].fill(buf, y, n)
             self.pos += n
@@ -124,6 +133,25 @@ def full_suite(base):
     check("test files removed after cancel", left == [], left)
     report.build_html(r.to_dict())                     # must render without errors
 
+    r, a, left = run_full(os.path.join(base, "f-readonly"), "readonly")
+    check("read-only card: 'not saving', not 'fake'", a["kind"] == "not_saving" and r.writes_ignored,
+          f"{a['kind']} ignored={r.writes_ignored}")
+    check("read-only card: stopped after the probe", r.tested_bytes == engine.PROBE_SIZE, r.tested_bytes)
+    check("read-only card: probe file removed", left == [], left)
+    report.build_html(r.to_dict(), "Sim", 8)
+
+    r, a, _ = run_full(os.path.join(base, "f-discard-existing"), "discard", existing=100 * MiB, capacity=192 * MiB)
+    check("fake with existing files: still fake", a["kind"] == "fake" and not r.writes_ignored, a["kind"])
+    check("fake with existing files: capacity includes them (292 MiB)", a.get("usable") == 292 * MiB, a.get("usable"))
+    report.build_html(r.to_dict(), "Sim", 8)
+
+    r, a, _ = run_full(os.path.join(base, "f-full-fake"), "discard", existing=300 * MiB, capacity=0)
+    check("fake already full of files: 'not saving' with the fake caveat",
+          a["kind"] == "not_saving" and a["could_be_full_fake"] and not r.writes_ignored,
+          f"{a['kind']} caveat={a.get('could_be_full_fake')} ignored={r.writes_ignored}")
+    check("fake already full of files: whole free space tested", r.tested_bytes > 300 * MiB, r.tested_bytes)
+    report.build_html(r.to_dict(), "Sim", 8)
+
 
 # =================================================================== quick test
 class SimVolume:
@@ -172,6 +200,8 @@ class SimVolume:
             raise WinIOError(1167, "The device is not connected")
         if self.write_protect:
             raise WinIOError(19, "The media is write protected")
+        if self.behaviour == "readonly":
+            return                   # reports success, stores nothing
         data = bytes(buf.view[:n])
         for k, s in enumerate(range(pos // 4096, (pos + n) // 4096)):
             if not self.beyond(s):
@@ -224,6 +254,13 @@ def quick_suite(base):
     check("fake (discards data) detected", a["kind"] == "fake", a["kind"])
     check("capacity estimate within 40 MB of 3 GiB", abs((a.get("usable") or 0) - 3 * GiB) < 40e6, a.get("usable"))
     check("real area restored", not dev.damaged_sectors(), len(dev.damaged_sectors()))
+    check("fake is not mistaken for read-only", not r.writes_ignored, r.unchanged_sectors)
+
+    dev = SimVolume(L, "readonly")
+    r, a, pend = run_quick(base, dev)
+    check("read-only card: 'not saving', writes ignored", a["kind"] == "not_saving" and r.writes_ignored,
+          f"{a['kind']} unchanged={r.unchanged_sectors} bad={r.bad_bytes // 4096}")
+    check("read-only card: no backup left behind", pend == [], len(pend))
 
     dev = SimVolume(L, "wrap", capacity=2 * GiB)
     r, a, pend = run_quick(base, dev)
