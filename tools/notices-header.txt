@@ -1,0 +1,26 @@
+Third-party software in FlashMemoryTester.exe
+=============================================
+
+Flash Memory Tester itself is under the MIT License (see LICENSE). The .exe
+also contains the following third-party software, each under its own licence.
+
+- Python (the interpreter and standard library), with Microsoft's Visual C++
+  runtime (VCRUNTIME140.dll), bzip2, libffi, OpenSSL (libcrypto), Zstandard
+  and Tcl/Tk: their licences follow below, as published with Python for
+  Windows (Python's LICENSE.txt).
+
+- PyInstaller bootloader: GPL 2.0 or later with the PyInstaller bootloader
+  exception, which allows programs built with it to be distributed under any
+  licence. https://github.com/pyinstaller/pyinstaller/blob/develop/COPYING.txt
+
+- zlib (Jean-loup Gailly and Mark Adler, zlib licence), xz/liblzma (BSD Zero
+  Clause / public domain) and libtommath (public domain / Unlicense): these
+  licences require no notice in binary programs. They are credited here anyway.
+
+Not included: Microsoft Edge, which the app uses to print PDF reports, is the
+copy already installed on the PC.
+
+
+Python's LICENSE.txt
+====================
+

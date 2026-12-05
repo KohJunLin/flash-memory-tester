@@ -253,7 +253,7 @@ is *wrap-around*: a fake card that ignores the high address bits, so writes past
 land back at the start and overwrite earlier data. The distance between the two positions gives the
 real capacity.
 
-**Full test** (approach of H2testw and F3):
+**Full test** (writes and checks all free space, the same general approach as other card-checking tools):
 - First writes a small file twice with different data. If both read back the same and neither is the
   test data, the card is ignoring writes and the test stops within seconds.
 - Then fills the free space (minus a small safety margin of 4–64 MB) with files of stamped 4 KB
@@ -261,7 +261,7 @@ real capacity.
 - Catches wrap-around of any size.
 - Existing files are not touched, unless *Delete all files on the card first* is ticked.
 
-**Quick test** (approach of ValiDrive):
+**Quick test** (samples spots across the card, the same general approach as other card-checking tools):
 - Opens the volume through its drive letter and locks it. If other programs have files open on it,
   the lock fails and the test stops; it never forces a dismount. It tests up to 256 spots of 1 MB
   each, spread evenly from near the start to the very end of the volume.
@@ -370,7 +370,8 @@ is present. The quick test is selected unless `--full` is given.
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-This creates `.venv`, installs PyInstaller and writes `dist\FlashMemoryTester.exe`.
+This creates `.venv`, installs PyInstaller and writes `dist\FlashMemoryTester.exe`, plus `dist\LICENSE`
+and `dist\THIRD-PARTY-NOTICES.txt`, which are published with every release.
 
 ### Development checks
 
@@ -393,3 +394,12 @@ damaged, edited, old-format or mismatched backup to a card, or over data saved s
 - `flashtester/report.py`: verdict logic and the HTML/PDF report
 - `flashtester/app.py`: the window
 - `tools/make_icon.py`: draws the app icon
+- `tools/notices-header.txt`: the start of `THIRD-PARTY-NOTICES.txt`
+
+## Licence
+
+Flash Memory Tester is free software under the [MIT License](LICENSE): you may use, copy, change
+and share it, as long as the copyright and licence notice stay with it. It comes with no warranty.
+
+The `.exe` also contains Python, Tcl/Tk, OpenSSL and a few small libraries, each under its own
+licence; `THIRD-PARTY-NOTICES.txt` (published with every release) lists them with their licence texts.

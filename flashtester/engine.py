@@ -1,10 +1,10 @@
 """Test engine. Two modes:
 
 * FullTest  - fills all free space with files of stamped data, then reads every
-              byte back (h2testw/f3 style). Exact, safe for existing files, slow.
+              byte back. Exact, safe for existing files, slow.
 * QuickTest - as the signed-in user, locks the volume and tests ~256 spots
               spread over the whole card, saving and restoring the original data
-              at each spot (ValiDrive style), plus a wrap-around probe. Fast, approximate.
+              at each spot, plus a wrap-around probe. Fast, approximate.
 
 Every 4 KiB sector of test data starts with MAGIC + run id + its own absolute
 position. When a sector reads back wrong, its stamp tells us whether the data was
