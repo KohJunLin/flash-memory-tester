@@ -45,13 +45,18 @@ def old_content(x, n):
     return b"".join(struct.pack("<QQ", 0xDEAD, s) * 256 for s in range(x // 4096, (x + n) // 4096))
 
 
-def run_full(folder, behaviour, cancel_at=None, existing=0, **kw):
-    """behaviour: healthy | discard | wrap | disconnect | unopenable | readonly"""
+def run_full(folder, behaviour, cancel_at=None, existing=0, wipe=False, swap=False, **kw):
+    """behaviour: healthy | discard | wrap | disconnect | unopenable | readonly.
+    wipe: tick 'delete all files first'; swap: a different card is in the drive by the time it starts."""
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder)
+    with open(os.path.join(folder, "photo.jpg"), "w") as f:
+        f.write("existing file")
     sim = make_sim_drive(folder, FULL_TOTAL, existing)
+    other = dataclasses.replace(sim, volume_serial=sim.volume_serial + 1)
     gone = {"v": False}
-    engine.winio.get_drive_info = lambda letter: None if gone["v"] else sim
+    engine.winio.get_drive_info = lambda letter: None if gone["v"] else (other if swap else sim)
+    engine.winio.is_testable_removable = lambda letter: True
     engine.winio.device_present = lambda letter: not gone["v"]
     engine.FILE_SIZE = 64 * MiB
     real_handle = winio.Handle
@@ -93,7 +98,7 @@ def run_full(folder, behaviour, cancel_at=None, existing=0, **kw):
     def emit(kind, **d):
         if cancel_at and kind == "progress" and d["done"] >= cancel_at:
             cancel.set()
-    t = engine.FullTest(sim, emit, cancel)
+    t = engine.FullTest(sim, emit, cancel, wipe_first=wipe)
     state["pat"] = engine.Pattern(t.run_id, engine.FULL_CHUNK)
     try:
         r = t.run()
@@ -108,7 +113,14 @@ def full_suite(base):
     print("Full test")
     r, a, left = run_full(os.path.join(base, "f-healthy"), "healthy")
     check("healthy card passes", a["kind"] == "pass" and r.bad_bytes == 0, a["kind"])
-    check("test files removed", left == [], left)
+    check("test files removed, existing file kept", left == ["photo.jpg"], left)
+
+    r, a, left = run_full(os.path.join(base, "f-wipe"), "healthy", wipe=True)
+    check("wipe: existing file deleted, card passes", left == [] and a["kind"] == "pass", f"{left} {a['kind']}")
+
+    r, a, left = run_full(os.path.join(base, "f-swap"), "healthy", wipe=True, swap=True)
+    check("card swapped before wipe: nothing deleted", left == ["photo.jpg"], left)
+    check("card swapped before wipe: clear error", "no longer the card" in (r.fatal_error or ""), r.fatal_error)
 
     r, a, _ = run_full(os.path.join(base, "f-discard"), "discard", capacity=192 * MiB)
     check("fake (discards data) detected", a["kind"] == "fake", a["kind"])
@@ -130,14 +142,14 @@ def full_suite(base):
     r, a, left = run_full(os.path.join(base, "f-cancel"), "healthy", cancel_at=100 * MiB)
     check("cancel while writing: nothing checked", a["kind"] == "incomplete" and a["nothing_checked"],
           f"{a['kind']} tested={r.tested_bytes}")
-    check("test files removed after cancel", left == [], left)
+    check("test files removed after cancel", left == ["photo.jpg"], left)
     report.build_html(r.to_dict())                     # must render without errors
 
     r, a, left = run_full(os.path.join(base, "f-readonly"), "readonly")
     check("read-only card: 'not saving', not 'fake'", a["kind"] == "not_saving" and r.writes_ignored,
           f"{a['kind']} ignored={r.writes_ignored}")
     check("read-only card: stopped after the probe", r.tested_bytes == engine.PROBE_SIZE, r.tested_bytes)
-    check("read-only card: probe file removed", left == [], left)
+    check("read-only card: probe file removed", left == ["photo.jpg"], left)
     report.build_html(r.to_dict(), "Sim", 8)
 
     r, a, _ = run_full(os.path.join(base, "f-discard-existing"), "discard", existing=100 * MiB, capacity=192 * MiB)
@@ -335,6 +347,15 @@ def report_suite():
     report.build_html(dict(base, drive=pi_card))
     whole = dict(letter="Z", total=31_900_000_000, disk_size=31_914_983_424, partition_length=31_910_000_000)
     check("whole card still passes", report.analyse(dict(base, drive=whole), None)["kind"] == "pass")
+    unreadable = dict(base, drive=whole, bad_bytes=GiB, good_bytes=0, first_bad_offset=0, read_errors=GiB // (4 * MiB),
+                      garbage_sectors=GiB // 4096, cells=["bad"] * 128)
+    k = report.analyse(unreadable, None)["kind"]
+    check("unreadable card: 'faulty', not 'not saving'", k == "faulty", k)
+    report.build_html(unreadable)
+    wrap_files = dict(base, drive=whole, existing_bytes=GiB, alias_period=2 * GiB, aliased_sectors=1000,
+                      tested_bytes=8 * GiB, bad_bytes=7 * GiB, first_bad_offset=GiB, cells=["bad"] * 128)
+    a = report.analyse(wrap_files, None)
+    check("wrap-around with files: failed area excludes files", a["failed"] == 7 * GiB, a["failed"])
 
 
 if __name__ == "__main__":

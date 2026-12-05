@@ -86,11 +86,15 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
     a["has_existing"] = existing > 0.01 * (d.get("total") or reported or 1)
     # Nothing written was kept anywhere, not even at the start: a failed (usually read-only) card,
     # not a fake (fakes store their first gigabytes correctly).
+    # Only areas that could actually be read back count: a card that can't be read at all is faulty,
+    # not "not saving".
     if quick:
-        checked = r.get("checked_samples", 0)
-        nothing_kept = checked >= 2 and r["bad_samples"] >= checked
+        compared = r.get("checked_samples", 0) - r.get("read_errors", 0)
+        nothing_kept = compared >= 2 and r["bad_samples"] - r.get("read_errors", 0) >= compared
     else:
-        nothing_kept = tested > 0 and bad >= 0.99 * tested and (fb or 0) == 0
+        unread = r.get("read_errors", 0) * 4 * 2**20          # full test: read errors are counted per 4 MiB chunk
+        compared = tested - unread
+        nothing_kept = compared > 0 and bad - unread >= 0.99 * compared and (fb or 0) == 0
     a["not_saving"] = (nothing_kept or r.get("writes_ignored", False)) and not a["wrap"]
     # If existing files fill a fake card's real memory, its free space fails the same way.
     a["could_be_full_fake"] = a["not_saving"] and existing > 0.25 * (d.get("total") or 1)
@@ -113,7 +117,9 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
         a["usable"] = period
         a["usable_text"] = f"≈ {gb(period, 1)}" if quick else gb(period)
         a["usable_range"] = (period, period)
-        a["failed"] = max(space - period, 0) if quick else max(tested - period, 0)
+        # Full test: test positions start after existing files, so the real memory covers
+        # only (period - existing) of the tested area.
+        a["failed"] = max(space - period, 0) if quick else max(tested - max(period - existing, 0), 0)
     elif quick:
         if fake:
             lo, hi = r["last_good_before_bad"] or 0, fb
@@ -126,7 +132,8 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
     else:
         if fb is not None and tested:
             tail = tested - fb
-            fake = bad >= 0.9 * tail and bad >= 0.01 * tested and fb < 0.97 * tested
+            # A fake stores its first part correctly, so failures must start after a working area.
+            fake = bad >= 0.9 * tail and bad >= 0.01 * tested and 0 < fb < 0.97 * tested
         # Test positions start at the free space, so add the space existing files occupy (approximate:
         # file systems don't always put free space after the files).
         a["usable"] = existing + fb if fake else max(tested - bad, 0)
@@ -662,63 +669,20 @@ def html_to_pdf(html_path: str, pdf_path: str) -> bool:
     if not edge:
         return False
     uri = "file:///" + os.path.abspath(html_path).replace("\\", "/").replace(" ", "%20")
-    ok = lambda: os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 1000
-    attempts = [[], ["--no-sandbox"]]
-    for extra in attempts + ([None] if winio.is_admin() else []):
-        profile = tempfile.mkdtemp(prefix="fmt-edge-")
-        args = ["--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
-                f"--user-data-dir={profile}", "--no-pdf-header-footer", *(extra or []),
-                f"--print-to-pdf={pdf_path}", uri]
-        try:
-            if os.path.exists(pdf_path):
-                os.remove(pdf_path)
-            if extra is None:
-                # Edge silently prints nothing when run as administrator (seen after a quick test),
-                # so run it once more as the signed-in user, without elevation.
-                _run_unelevated(edge, args, ok, timeout=90)
-            else:
-                subprocess.run([edge, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90,
-                               creationflags=0x08000000)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        finally:
-            shutil.rmtree(profile, ignore_errors=True)
-        if ok():
-            return True
-    return False
-
-
-def _run_unelevated(exe: str, args: list[str], done, timeout: float = 90) -> None:
-    """From an elevated process, run a program as the signed-in user at normal (limited) rights,
-    using a one-off scheduled task. Waits until done() is true or the timeout passes."""
-    import time
-    from xml.sax.saxutils import escape
-    user = f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')}".lstrip("\\")
-    name = f"FlashMemoryTester-PDF-{os.getpid()}"
-    xml = f"""<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <Principals><Principal id="u"><UserId>{escape(user)}</UserId><LogonType>InteractiveToken</LogonType>
-    <RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
-  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT5M</ExecutionTimeLimit><Hidden>true</Hidden></Settings>
-  <Actions Context="u"><Exec><Command>{escape(exe)}</Command>
-    <Arguments>{escape(subprocess.list2cmdline(args))}</Arguments></Exec></Actions>
-</Task>"""
-    fd, xml_path = tempfile.mkstemp(suffix=".xml", prefix="fmt-task-")
-    with os.fdopen(fd, "w", encoding="utf-16") as f:
-        f.write(xml)
-    quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
+    # Edge is only run with its sandbox on. Run as administrator it prints nothing; the app then
+    # keeps the HTML report (the app itself no longer needs administrator rights).
+    profile = tempfile.mkdtemp(prefix="fmt-edge-")
     try:
-        if subprocess.run(["schtasks", "/create", "/tn", name, "/xml", xml_path, "/f"], **quiet).returncode:
-            return
-        subprocess.run(["schtasks", "/run", "/tn", name], **quiet)
-        end = time.time() + timeout
-        while time.time() < end and not done():
-            time.sleep(0.5)
-        time.sleep(1)                                   # let Edge finish closing the file
+        if os.path.exists(pdf_path):
+            os.remove(pdf_path)
+        subprocess.run([edge, "--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
+                        f"--user-data-dir={profile}", "--no-pdf-header-footer", f"--print-to-pdf={pdf_path}", uri],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90, creationflags=0x08000000)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
     finally:
-        subprocess.run(["schtasks", "/delete", "/tn", name, "/f"], **quiet)
-        os.remove(xml_path)
+        shutil.rmtree(profile, ignore_errors=True)
+    return os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 1000
 
 
 def reports_folder() -> str:

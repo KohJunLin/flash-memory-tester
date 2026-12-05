@@ -18,6 +18,9 @@ VERDICT_COLORS = {"pass": "#2f855a", "partial_pass": "#b7791f", "fake": "#c0392b
                   "not_saving": "#c0392b",
                   "incomplete": "#b7791f", "error": "#b7791f"}
 ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+# The quick test runs the whole app as administrator and trusts files that any program running as the
+# user can change. It stays off until it is rebuilt as a small, separate administrator helper.
+QUICK_TEST_ENABLED = False
 
 
 def keep_awake(on: bool):
@@ -54,7 +57,8 @@ class App(tk.Tk):
         self.drive_mask = None
         self.closing = False
 
-        self.mode = tk.StringVar(value="quick" if args.quick else ("full" if args.full else "quick"))
+        quick = QUICK_TEST_ENABLED and (args.quick or not args.full)
+        self.mode = tk.StringVar(value="quick" if quick else "full")
         self.wipe = tk.BooleanVar(value=False)
         self.brand = tk.StringVar(value=args.brand or "")
         self.capacity = tk.StringVar(value=args.capacity or "")
@@ -71,7 +75,9 @@ class App(tk.Tk):
         self.after(3000, self._watch_drives)
         self.after(400, self._check_backups)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        if args.autostart and args.drive:
+        # Only autostart on the exact drive asked for; never fall back to another one.
+        if QUICK_TEST_ENABLED and args.autostart and args.drive and \
+                any(d.letter == args.drive.upper() for d in self.drives):
             self.after(800, self.start)
 
     # ------------------------------------------------------------ layout
@@ -145,11 +151,15 @@ class App(tk.Tk):
 
         # mode
         self._section(outer, "3.  Type of test")
-        self.quick_rb = ttk.Radiobutton(outer, text="Quick test: about 2–5 minutes", value="quick",
-                                        variable=self.mode, command=self._update_mode)
+        self.quick_rb = ttk.Radiobutton(outer, text="Quick test: about 2–5 minutes" if QUICK_TEST_ENABLED else
+                                        "Quick test: not available in this version", value="quick",
+                                        variable=self.mode, command=self._update_mode,
+                                        state="normal" if QUICK_TEST_ENABLED else "disabled")
         self.quick_rb.pack(anchor="w")
         ttk.Label(outer, text="Checks 256 spots spread over the whole card and puts the original data back. "
-                              "Spots fake capacity reliably. Windows will ask for administrator permission.",
+                              "Spots fake capacity reliably. Windows will ask for administrator permission."
+                  if QUICK_TEST_ENABLED else
+                  "Turned off while it is being made safer. Use the full test, which checks every byte.",
                   style="Hint.TLabel", wraplength=740).pack(anchor="w", padx=(22, 0))
         self.full_rb = ttk.Radiobutton(outer, text="Full test: checks every byte", value="full",
                                        variable=self.mode, command=self._update_mode)
@@ -279,6 +289,14 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------ backups from interrupted quick tests
     def _check_backups(self):
+        if not QUICK_TEST_ENABLED:
+            # Restoring writes to a card as administrator from files the user can change, so this version
+            # doesn't do it. Just say where an old backup is, without trusting anything inside it.
+            if engine.pending_backups():
+                messagebox.showinfo(APP_NAME, "An earlier quick test was interrupted, and the card data it saved "
+                                    f"is still in:\n{winio.app_data_folder()}\n\nThis version can’t put it back. "
+                                    "If the card works normally, you can delete that folder.")
+            return
         for meta in engine.pending_backups():
             ans = messagebox.askyesnocancel(
                 APP_NAME,
@@ -343,6 +361,8 @@ class App(tk.Tk):
             return
         mode = self.mode.get()
 
+        if mode == "quick" and not QUICK_TEST_ENABLED:
+            return
         if mode == "quick" and not winio.is_admin():
             if messagebox.askokcancel(APP_NAME, "The quick test needs administrator permission.\n\n"
                                       "The app will restart and Windows will ask for permission. "
@@ -381,6 +401,12 @@ class App(tk.Tk):
                                                  f"({', '.join(d.entries[:5])}{'…' if len(d.entries) > 5 else ''})?",
                                        icon="warning"):
                 return
+        # The dialogs can stay open indefinitely: make sure it's still the same card.
+        if not d.same_card(winio.get_drive_info(d.letter)) or not winio.is_testable_removable(d.letter):
+            messagebox.showwarning(APP_NAME, f"Drive {d.letter}: changed while you were deciding (card removed or "
+                                             "swapped). Nothing was started. Check the card and try again.")
+            self.refresh_drives()
+            return
 
         self.cancel.clear()
         self.cells = []
@@ -422,8 +448,9 @@ class App(tk.Tk):
 
     def _set_inputs(self, enabled: bool):
         st = "normal" if enabled else "disabled"
-        for w in (self.refresh_btn, self.brand_entry, self.cap_entry, self.quick_rb, self.full_rb, self.start_btn):
+        for w in (self.refresh_btn, self.brand_entry, self.cap_entry, self.full_rb, self.start_btn):
             w.config(state=st)
+        self.quick_rb.config(state=st if QUICK_TEST_ENABLED else "disabled")
         self.drive_box.config(state="readonly" if enabled else "disabled")
         self.cancel_btn.config(state="disabled" if enabled else "normal")
         self._update_mode()

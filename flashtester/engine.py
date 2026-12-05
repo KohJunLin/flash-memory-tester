@@ -245,6 +245,13 @@ class FullTest(_Base):
         try:
             try:
                 if self.wipe_first:
+                    # The card may have been swapped, or the letter reused, since the user confirmed.
+                    now = winio.get_drive_info(self.drive.letter)
+                    if now is None:
+                        raise DeviceDisconnected()
+                    if not self.drive.same_card(now) or not winio.is_testable_removable(self.drive.letter):
+                        raise RuntimeError(f"Drive {self.drive.letter}: is no longer the card you confirmed, so "
+                                           "nothing was deleted. Check the card and start the test again.")
                     self.phase("Deleting existing files", 0)
                     wipe_drive(self.drive, self.emit)
                 if os.path.isdir(self.dir):

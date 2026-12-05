@@ -166,7 +166,16 @@ class DriveInfo:
     product: str = ""
     serial: str = ""
     bus: str = ""
+    volume_serial: int = 0              # the file system's serial number (changes when reformatted)
     entries: list[str] = field(default_factory=list)   # top-level files/folders
+
+    def same_card(self, other: "DriveInfo | None") -> bool:
+        """True if `other` (read again later) is still the card these details describe. Card readers
+        often give every card the same device serial, so the file system's own serial and the
+        partition layout are compared too."""
+        return other is not None and all(getattr(self, k) == getattr(other, k) for k in (
+            "letter", "volume_serial", "filesystem", "label", "total", "disk_size", "partition_offset",
+            "partition_length", "serial"))
 
     @property
     def root(self) -> str:
@@ -208,6 +217,19 @@ def system_drive_letter() -> str:
     return os.environ.get("SystemDrive", "C:")[0].upper()
 
 
+def is_testable_removable(letter: str) -> bool:
+    """A removable drive that isn't the system drive (checked again right before deleting anything)."""
+    letter = letter.upper()
+    return (letter != system_drive_letter() and letter != _windows_drive_letter()
+            and k32.GetDriveTypeW(f"{letter}:\\") == DRIVE_REMOVABLE)
+
+
+def _windows_drive_letter() -> str:
+    buf = ctypes.create_unicode_buffer(261)
+    n = k32.GetSystemWindowsDirectoryW(buf, 261)
+    return buf.value[0].upper() if n else "C"
+
+
 def list_removable_drives() -> list[DriveInfo]:
     mask = k32.GetLogicalDrives()
     sysd = system_drive_letter()
@@ -216,7 +238,7 @@ def list_removable_drives() -> list[DriveInfo]:
         if not mask & (1 << i):
             continue
         letter = chr(65 + i)
-        if letter == sysd:
+        if letter in (sysd, _windows_drive_letter()):
             continue
         if k32.GetDriveTypeW(f"{letter}:\\") != DRIVE_REMOVABLE:
             continue
@@ -230,11 +252,13 @@ def get_drive_info(letter: str) -> DriveInfo | None:
     root = f"{letter}:\\"
     label = ctypes.create_unicode_buffer(261)
     fs = ctypes.create_unicode_buffer(261)
-    if not k32.GetVolumeInformationW(root, label, 261, None, None, None, fs, 261):
+    vser = wt.DWORD()
+    if not k32.GetVolumeInformationW(root, label, 261, ctypes.byref(vser), None, None, fs, 261):
         return None   # no media inserted / unreadable
     total, free = ctypes.c_ulonglong(), ctypes.c_ulonglong()
     k32.GetDiskFreeSpaceExW(root, None, ctypes.byref(total), ctypes.byref(free))
-    info = DriveInfo(letter=letter, label=label.value, filesystem=fs.value, total=total.value, free=free.value)
+    info = DriveInfo(letter=letter, label=label.value, filesystem=fs.value, total=total.value, free=free.value,
+                     volume_serial=vser.value)
     try:
         info.entries = sorted(e for e in os.listdir(root) if e.lower() != "system volume information")
     except OSError:

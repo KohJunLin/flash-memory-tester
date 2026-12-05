@@ -3,16 +3,22 @@
 A Windows desktop app that checks SD cards and USB drives for **fake capacity** and **faulty memory**,
 then saves a two-page A4 PDF report written for non-technical readers.
 
+> **Version 1.0.3: the quick test is turned off.** A code and security review found that it ran the whole
+> app as administrator while trusting files any program can change, and that its backup and restore could
+> lose data in some failure cases. It will come back as a small, separate administrator helper. The full
+> test needs no administrator rights and is unaffected. The quick-test code is still in `engine.py`
+> (switched off by `QUICK_TEST_ENABLED` in `app.py`) and covered by the simulated tests.
+
 ## Requirements
 
 | | Needed |
 |---|---|
 | Operating system | Windows 10 or 11, 64-bit. Python is not needed; it is built into the `.exe`. |
 | PDF reports | Microsoft Edge (included with Windows 10 and 11). Without it, reports are saved as HTML. |
-| Permissions | None for the full test. The quick test needs an administrator account (Windows asks for permission). |
+| Permissions | None. Run it as a normal user (run as administrator, Edge can't print the PDF and the report is saved as HTML). |
 | Card connection | A card reader or USB port where the card shows up as a **removable drive with a drive letter**. |
 | Card format | A readable file system (FAT32, exFAT or NTFS). Unformatted (RAW) or write-protected cards can't be tested. |
-| Space on the PC | About 50 MB for the app and its temporary files, plus 256 MB free on the system drive during a quick test (for the backup of the card's data). |
+| Space on the PC | About 50 MB for the app and its temporary files. |
 | Memory and CPU | Any PC that runs Windows 10 or 11. The app uses under 100 MB of RAM. |
 
 Notes:
@@ -30,18 +36,17 @@ Notes:
 ## Using it
 
 1. Double-click `dist\FlashMemoryTester.exe` (no Python needed).
-2. Pick the card, optionally type what its label says (brand/model and capacity), and choose a test:
-   - **Quick test** (about 2–5 minutes): checks 256 spots spread across the whole card and puts the
-     original data back afterwards. Needs administrator permission; Windows asks when you start it.
-   - **Full test** (every byte; roughly 30 min to 2 h for a 32 GB card): fills the free space with test
-     data and reads it all back. Files on the card are kept, unless you tick *Delete all files on the card
-     first* so the whole card is tested.
-3. Press **Start test**. The PC is kept awake, a live map shows good and bad areas, and the PDF report
+2. Pick the card, and optionally type what its label says (brand/model and capacity).
+3. The **full test** checks every byte (roughly 10 min for a fast 16 GB card, up to 2 h for a slow 32 GB
+   card): it fills the free space with test data and reads it all back. Files on the card are kept, unless
+   you tick *Delete all files on the card first* so the whole card is tested. Before deleting anything the
+   app checks the card is still the one you confirmed.
+4. Press **Start test**. The PC is kept awake, a live map shows good and bad areas, and the PDF report
    opens automatically at the end.
 
 Reports are saved in `Documents\Flash Tester Reports` (raw results as JSON in its `Raw data` subfolder).
-If a quick test is interrupted (power cut, card pulled out), the card's original data stays saved in
-`%LOCALAPPDATA%\FlashMemoryTester`, and the app offers to put it back the next time it starts.
+If an earlier version's quick test was interrupted, its saved card data is in
+`%LOCALAPPDATA%\FlashMemoryTester`; this version only tells you it's there and doesn't restore it.
 
 ## How it works
 
@@ -63,41 +68,33 @@ The PDF is printed by Microsoft Edge (built into Windows). If Edge is missing, t
 
 What the app handles:
 - **Card pulled out or reader stops responding** mid-test: reported as *Test incomplete*, never as fake.
-  A quick test that was interrupted offers to restore the card's data next time.
 - **Write-protected cards** (SD lock switch): refused up front with a clear message.
-- **Unreadable spots** during a quick test: skipped and counted as bad instead of stopping the test.
-- **Wrap-around fakes**: the full test catches any wrap size; the quick test also probes for
-  wrap-around at power-of-two sizes (the common kind).
-- **Card swapped after picking it**: drive details are re-read when you press Start.
+- **Unreadable cards**: reported as *Faulty*, not as fake or read-only.
+- **Wrap-around fakes**: the full test catches any wrap size.
+- **Card swapped after picking it**: drive details are re-read when you press Start and again after the
+  confirmations, and before *Delete all files* the app checks it is still the same removable card.
 - **Failed cards that ignore writes** (read-only without reporting it): the full test first writes a small
   file twice with different data; if both read back the same and neither is the test data, it stops within
-  seconds. The quick test compares failed spots with their saved original data.
+  seconds.
 - **Cards that already hold files**: the full test can only use free space, so the report shows where that
   starts and adds the space taken by files to the real-capacity estimate. If files fill most of the card, a
   fake whose real memory is already full can look like a read-only card; the report says so.
 
 ## Known limitations
 
-- **Different administrator account:** if the quick test's permission prompt is answered with
-  another account's password, its backup and report go to that account's folders
-  (`%LOCALAPPDATA%` and Documents), not yours.
-- **Report after a quick test** opens with administrator rights (it is opened by the elevated app).
-  Edge won't print PDFs as administrator, so the app prints them through a one-off scheduled task that
-  runs as you; if that is blocked, the report is saved as HTML.
 - **Two copies at once:** nothing stops you running two copies on the same card. Don't.
 - **Capacity field** takes GB only (type `1000` for a 1 TB card).
 - **Laptops:** the PC is kept awake, but closing the lid or running out of battery still stops the test.
   Plug in and leave the lid open.
-- **PCs that block raw disk writes:** the quick test writes directly to the card's sectors. Some PCs
-  refuse this ("Access is denied") even for administrators with the card locked, while ordinary file
-  writes still work. The quick test then stops with an error instead of a verdict, and the card is left
-  unchanged; use the full test. Company policies that block removable-drive writes affect both tests.
+- **Managed PCs:** company policies that block writes to removable drives make the test fail.
+- **Card identity:** card readers often report the same serial for every card, and some cameras format
+  cards with a volume serial of 0000-0000, so a swapped card of the same size, format and label can't
+  always be told apart. Don't swap cards while the app is asking for confirmation.
 - **Very large or fast cards:** the full test is limited by the card's write speed; a 256 GB card
   can take many hours.
 - The full test writes its data to a `FlashTester-testdata` folder on the card and removes it afterwards.
 - Real-hardware testing so far: the full test on a fake card, a failed read-only card and a genuine
-  16 GB card (passed). The quick test has been run on one real card, on a PC that blocked its raw writes,
-  so its measuring and restoring have only been verified against simulated cards.
+  16 GB card (passed).
 
 ## Building
 
