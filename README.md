@@ -3,6 +3,28 @@
 A Windows desktop app that checks SD cards and USB drives for **fake capacity** and **faulty memory**,
 then saves a two-page A4 PDF report written for non-technical readers.
 
+## Requirements
+
+| | Needed |
+|---|---|
+| Operating system | Windows 10 or 11, 64-bit. Python is not needed; it is built into the `.exe`. |
+| PDF reports | Microsoft Edge (included with Windows 10 and 11). Without it, reports are saved as HTML. |
+| Permissions | None for the full test. The quick test needs an administrator account (Windows asks for permission). |
+| Card connection | A card reader or USB port where the card shows up as a **removable drive with a drive letter**. |
+| Card format | A readable file system (FAT32, exFAT or NTFS). Unformatted (RAW) or write-protected cards can't be tested. |
+| Space on the PC | About 50 MB for the app and its temporary files, plus 256 MB free on the system drive during a quick test (for the backup of the card's data). |
+| Memory and CPU | Any PC that runs Windows 10 or 11. The app uses under 100 MB of RAM. |
+
+Notes:
+- Some USB hard drives, SSDs and card readers report themselves to Windows as *fixed* rather than
+  removable disks. The app doesn't list these, so your main drive can never be picked by mistake.
+- The full test only tests **free space**. To test the whole card, empty it first or tick
+  *Delete all files on the card first*.
+- Test speed depends on the card and the reader. A USB 2.0 port or reader caps a card at about 35 MB/s.
+- The `.exe` isn't code-signed, so the first time you run it Windows SmartScreen may say
+  *Windows protected your PC*. Click **More info → Run anyway**. Some antivirus programs also
+  flag self-extracting Python apps; building it yourself with `build.ps1` gives an identical program.
+
 ## Using it
 
 1. Double-click `dist\FlashMemoryTester.exe` (no Python needed).
