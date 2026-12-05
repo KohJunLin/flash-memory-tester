@@ -16,8 +16,10 @@ then saves a two-page A4 PDF report written for non-technical readers.
 | Memory and CPU | Any PC that runs Windows 10 or 11. The app uses under 100 MB of RAM. |
 
 Notes:
-- Some USB hard drives, SSDs and card readers report themselves to Windows as *fixed* rather than
-  removable disks. The app doesn't list these, so your main drive can never be picked by mistake.
+- The app is meant for **SD/microSD cards and USB flash drives**. External hard drives and SSDs are
+  out of scope: Windows reports them as *fixed* disks, so the app doesn't list them (your main drive
+  can never be picked by mistake). Some card readers also report as fixed and won't show up.
+- The app won't test the drive it is running from, or a drive holding its temporary files or reports.
 - The full test only tests **free space**. To test the whole card, empty it first or tick
   *Delete all files on the card first*.
 - Test speed depends on the card and the reader. A USB 2.0 port or reader caps a card at about 35 MB/s.
@@ -51,11 +53,38 @@ another position** (wrap-around). The verdict is:
 | Verdict | Meaning |
 |---|---|
 | Passed | Everything read back exactly as written |
-| Not genuine (fake capacity) | Storage works up to a point, then (almost) everything above it fails |
+| Passed for the part tested | No errors, but the partition covers less than 90% of the card, so the rest wasn't tested |
+| Not genuine (fake capacity) | Storage works up to a point, then (almost) everything above it fails, or the card wraps around and overwrites its own start |
 | Faulty | Errors scattered across the card |
-| Test incomplete | Cancelled or interrupted; the report covers what was checked |
+| Test incomplete | Cancelled, card disconnected, or interrupted; the report covers only what was actually checked |
 
 The PDF is printed by Microsoft Edge (built into Windows). If Edge is missing, the report is saved as HTML.
+
+What the app handles:
+- **Card pulled out or reader stops responding** mid-test: reported as *Test incomplete*, never as fake.
+  A quick test that was interrupted offers to restore the card's data next time.
+- **Write-protected cards** (SD lock switch): refused up front with a clear message.
+- **Unreadable spots** during a quick test: skipped and counted as bad instead of stopping the test.
+- **Wrap-around fakes**: the full test catches any wrap size; the quick test also probes for
+  wrap-around at power-of-two sizes (the common kind).
+- **Card swapped after picking it**: drive details are re-read when you press Start.
+
+## Known limitations
+
+- **Different administrator account:** if the quick test's permission prompt is answered with
+  another account's password, its backup and report go to that account's folders
+  (`%LOCALAPPDATA%` and Documents), not yours.
+- **Report after a quick test** opens with administrator rights (it is opened by the elevated app).
+- **Two copies at once:** nothing stops you running two copies on the same card. Don't.
+- **Capacity field** takes GB only (type `1000` for a 1 TB card).
+- **Laptops:** the PC is kept awake, but closing the lid or running out of battery still stops the test.
+  Plug in and leave the lid open.
+- **Managed PCs:** company policies that block removable-drive writes or raw disk access will make
+  tests fail or the quick test refuse to start.
+- **Very large or fast cards:** the full test is limited by the card's write speed; a 256 GB card
+  can take many hours.
+- The full test writes its data to a `FlashTester-testdata` folder on the card and removes it afterwards.
+- The app has so far only been tested against simulated cards and one real fake card (full test).
 
 ## Building
 
@@ -72,8 +101,9 @@ This creates `.venv`, installs PyInstaller and writes `dist\FlashMemoryTester.ex
 .\.venv\Scripts\python.exe -m tests.sample_reports "$env:TEMP\fmt-samples"
 ```
 
-`engine_smoke` runs the full test against a folder with a simulated fake card. `sample_reports`
-renders the report for passed, fake (full and quick) and faulty results.
+`engine_smoke` runs both tests against simulated cards (healthy, fake, wrap-around, unreadable spots,
+write-protected, disconnected, cancelled) and checks the quick test restores the original data.
+`sample_reports` renders the report for each kind of result.
 
 ## Layout
 

@@ -14,7 +14,8 @@ from tkinter import messagebox, ttk
 from . import APP_NAME, __version__, engine, report, winio
 
 COLORS = {"untested": "#d5dbe3", "written": "#8fb3d9", "good": "#2f855a", "bad": "#c0392b", "partial": "#d69e2e"}
-VERDICT_COLORS = {"pass": "#2f855a", "fake": "#c0392b", "faulty": "#c0392b", "incomplete": "#b7791f", "error": "#b7791f"}
+VERDICT_COLORS = {"pass": "#2f855a", "partial_pass": "#b7791f", "fake": "#c0392b", "faulty": "#c0392b",
+                  "incomplete": "#b7791f", "error": "#b7791f"}
 ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
 
 
@@ -126,6 +127,8 @@ class App(tk.Tk):
         self.refresh_btn.pack(side="left", padx=(8, 0))
         self.drive_info = ttk.Label(outer, text="", style="Hint.TLabel")
         self.drive_info.pack(anchor="w", pady=(4, 0))
+        self.drive_warn = ttk.Label(outer, text="", style="Warn.TLabel", wraplength=740)
+        self.drive_warn.pack(anchor="w")
 
         # label
         self._section(outer, "2.  What does the card’s label say?  (optional, used in the report)")
@@ -222,12 +225,32 @@ class App(tk.Tk):
                 self.refresh_drives()
         self.after(3000, self._watch_drives)
 
+    def drive_problem(self, d: winio.DriveInfo) -> str | None:
+        """A reason this drive can't be tested at all, or None."""
+        if d.letter in winio.app_drive_letters():
+            return (f"This app is running from {d.letter}: (or keeps its files there), so it can’t test that drive. "
+                    "Copy FlashMemoryTester.exe to your PC, for example the Desktop, and run it from there.")
+        if d.write_protected:
+            return ("This card is write-protected. If it is an SD card, slide the small lock switch on its side "
+                    "towards the metal contacts, then remove and reinsert it and press Refresh.")
+        return None
+
+    def drive_caution(self, d: winio.DriveInfo) -> str | None:
+        """Something worth knowing before testing this drive, or None."""
+        if d.partly_covered:
+            return (f"{d.letter}: covers only {winio.fmt_gb(d.partition_length)} of this "
+                    f"{winio.fmt_gb(d.disk_size)} device. The rest (another partition or unformatted space) "
+                    "won’t be tested, so a fake card could still pass.")
+        return None
+
     def _update_drive_info(self):
         d = self.selected_drive()
         if not d:
             self.drive_info.config(text="")
+            self.drive_warn.config(text="")
             self._update_mode()
             return
+        self.drive_warn.config(text=self.drive_problem(d) or self.drive_caution(d) or "")
         files = len(d.entries)
         txt = f"{winio.fmt_gb(d.free)} free of {winio.fmt_gb(d.total)}"
         if d.disk_size:
@@ -306,6 +329,17 @@ class App(tk.Tk):
         if self.capacity.get().strip() and self._claimed() is None:
             messagebox.showwarning(APP_NAME, "The capacity should be a number of GB, for example 32.")
             return
+        # re-read the drive in case the card was swapped since the list was refreshed
+        fresh = winio.get_drive_info(d.letter)
+        if fresh is None:
+            messagebox.showwarning(APP_NAME, f"Drive {d.letter}: is no longer available. Insert the card and press Refresh.")
+            self.refresh_drives()
+            return
+        d = fresh
+        problem = self.drive_problem(d)
+        if problem:
+            messagebox.showwarning(APP_NAME, problem)
+            return
         mode = self.mode.get()
 
         if mode == "quick" and not winio.is_admin():
@@ -326,6 +360,9 @@ class App(tk.Tk):
 
         # confirmation
         lines = [f"Test drive {d.letter}:  {d.label or '(no label)'}  ·  {winio.fmt_gb(d.total)}  ·  {d.device_name}", ""]
+        caution = self.drive_caution(d)
+        if caution:
+            lines += ["Note: " + caution, ""]
         if mode == "quick":
             lines += ["The quick test locks the card for a few minutes. Close any windows or programs using it.",
                       "Files on the card are kept: the original data at each test spot is saved first and put back afterwards.",
@@ -442,9 +479,11 @@ class App(tk.Tk):
         if analysis:
             kind = analysis["kind"]
             text = {"pass": "Passed: no problems found.",
+                    "partial_pass": "Passed for the part tested, but only part of the card could be reached.",
                     "fake": f"Not genuine: only about {winio.fmt_gb(analysis.get('usable'), 1)} of the card actually works.",
                     "faulty": "Faulty: parts of the card do not store data reliably.",
-                    "incomplete": "Test incomplete: see the report for what was checked.",
+                    "incomplete": ("Stopped: the card was disconnected during the test." if result.disconnected else
+                                   "Test incomplete: see the report for what was checked."),
                     "error": f"The test could not run: {result.fatal_error}"}[kind]
             self.verdict_lbl.config(text=text, foreground=VERDICT_COLORS[kind])
         self.phase_lbl.config(text="Finished." if result.completed else "Stopped.")

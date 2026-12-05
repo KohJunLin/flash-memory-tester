@@ -24,11 +24,22 @@ FILE_FLAG_WRITE_THROUGH = 0x80000000
 DRIVE_REMOVABLE = 2
 ERROR_DISK_FULL = 112
 ERROR_HANDLE_DISK_FULL = 39
+ERROR_WRITE_PROTECT = 19
+# Errors that mean "the device is gone", not "this part of the card is bad".
+DISCONNECT_ERRORS = {
+    15,    # ERROR_INVALID_DRIVE
+    21,    # ERROR_NOT_READY
+    55,    # ERROR_DEV_NOT_EXIST
+    433,   # ERROR_NO_SUCH_DEVICE
+    1006,  # ERROR_FILE_INVALID (volume was dismounted or changed underneath us)
+    1167,  # ERROR_DEVICE_NOT_CONNECTED
+}
 
 IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400
 IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS = 0x00560000
 IOCTL_DISK_GET_DRIVE_GEOMETRY_EX = 0x000700A0
 IOCTL_DISK_GET_LENGTH_INFO = 0x0007405C
+IOCTL_DISK_IS_WRITABLE = 0x00070024
 FSCTL_LOCK_VOLUME = 0x00090018
 FSCTL_UNLOCK_VOLUME = 0x0009001C
 FSCTL_DISMOUNT_VOLUME = 0x00090020
@@ -149,6 +160,8 @@ class DriveInfo:
     disk_number: int | None = None
     disk_size: int | None = None        # whole device as reported to Windows
     partition_offset: int | None = None
+    partition_length: int | None = None  # the part of the device this drive letter covers
+    write_protected: bool = False
     vendor: str = ""
     product: str = ""
     serial: str = ""
@@ -162,6 +175,19 @@ class DriveInfo:
     @property
     def device_name(self) -> str:
         return " ".join(p for p in (self.vendor, self.product) if p).strip() or "Unknown device"
+
+    @property
+    def coverage(self) -> float | None:
+        """Share of the whole device that this drive letter covers (None if unknown)."""
+        if self.disk_size and self.partition_length:
+            return self.partition_length / self.disk_size
+        return None
+
+    @property
+    def partly_covered(self) -> bool:
+        """True when other partitions or unallocated space would be left untested."""
+        c = self.coverage
+        return c is not None and c < 0.9
 
     def describe(self) -> str:
         lab = self.label or "no label"
@@ -232,10 +258,14 @@ def get_drive_info(letter: str) -> DriveInfo | None:
             raw = vol.ioctl(IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, 64)
             n, = struct.unpack_from("<I", raw)
             if n >= 1:
-                disk, start, _length = struct.unpack_from("<I4xqq", raw, 8)
-                info.disk_number, info.partition_offset = disk, start
+                disk, start, length = struct.unpack_from("<I4xqq", raw, 8)
+                info.disk_number, info.partition_offset, info.partition_length = disk, start, length
         except (WinIOError, struct.error):
             pass
+        try:
+            vol.ioctl(IOCTL_DISK_IS_WRITABLE)
+        except WinIOError as e:
+            info.write_protected = e.errno == ERROR_WRITE_PROTECT
         vol.close()
 
     if info.disk_number is not None:
@@ -248,6 +278,28 @@ def get_drive_info(letter: str) -> DriveInfo | None:
                 pass
             disk.close()
     return info
+
+
+def device_present(letter: str) -> bool:
+    """Is a readable volume still mounted at this drive letter?"""
+    root = f"{letter}:\\"
+    if k32.GetDriveTypeW(root) <= 1:        # DRIVE_UNKNOWN / DRIVE_NO_ROOT_DIR
+        return False
+    fs = ctypes.create_unicode_buffer(64)
+    return bool(k32.GetVolumeInformationW(root, None, 0, None, None, None, fs, 64))
+
+
+def app_drive_letters() -> set[str]:
+    """Drives the app itself depends on: where it runs from, unpacks to, and saves to."""
+    paths = [sys.executable, os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else "",
+             getattr(sys, "_MEIPASS", ""), os.environ.get("TEMP", ""), documents_folder(),
+             os.environ.get("LOCALAPPDATA", "")]
+    out = set()
+    for p in paths:
+        drive = os.path.splitdrive(p)[0]
+        if len(drive) == 2 and drive[1] == ":":
+            out.add(drive[0].upper())
+    return out
 
 
 # ---------------------------------------------------------------- misc shell helpers

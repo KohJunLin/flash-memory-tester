@@ -4,10 +4,14 @@
               byte back (h2testw/f3 style). Exact, safe for existing files, slow.
 * QuickTest - with administrator rights, locks the volume and tests ~256 spots
               spread over the whole card, saving and restoring the original data
-              at each spot (ValiDrive style). Fast, approximate.
+              at each spot (ValiDrive style), plus a wrap-around probe. Fast, approximate.
 
 Every 4 KiB sector of test data starts with MAGIC + run id + its own absolute
-position, so wrap-around (aliasing) and dropped writes can be told apart.
+position. When a sector reads back wrong, its stamp tells us whether the data was
+never stored (no valid stamp) or belongs somewhere else (wrap-around). For
+wrap-around the distance between the two positions is a multiple of the card's
+real capacity, which is how that capacity is measured.
+
 Events are delivered through a callback so the GUI can run the test in a thread.
 """
 from __future__ import annotations
@@ -19,6 +23,7 @@ import shutil
 import struct
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from typing import Callable
@@ -41,6 +46,17 @@ class Cancelled(Exception):
     pass
 
 
+class DeviceDisconnected(RuntimeError):
+    def __init__(self):
+        super().__init__("The card was disconnected during the test, or the card reader stopped responding.")
+
+
+class WriteProtected(RuntimeError):
+    def __init__(self):
+        super().__init__("The card is write-protected. If it is an SD card, slide the small lock switch on its "
+                         "side towards the metal contacts, then insert it again.")
+
+
 # ------------------------------------------------------------------ result
 @dataclass
 class TestResult:
@@ -50,14 +66,18 @@ class TestResult:
     finished: str = ""
     completed: bool = False
     cancelled: bool = False
+    disconnected: bool = False
     fatal_error: str | None = None
-    tested_bytes: int = 0
+    planned_bytes: int = 0                     # bytes the test set out to cover (the map's full width)
+    tested_bytes: int = 0                      # bytes actually read back and checked
     good_bytes: int = 0
     bad_bytes: int = 0
     first_bad_offset: int | None = None
-    last_good_before_bad: int | None = None    # quick mode: last good sample position below first bad
+    last_good_before_bad: int | None = None    # quick mode: end of last good spot below first bad
     aliased_sectors: int = 0
     garbage_sectors: int = 0
+    alias_distances: list = field(default_factory=list)   # [[distance, count], ...] most common first
+    alias_period: int | None = None            # real capacity measured from wrap-around, if any
     write_errors: int = 0
     read_errors: int = 0
     write_speed: float = 0.0                   # bytes/s
@@ -67,7 +87,9 @@ class TestResult:
     read_seconds: float = 0.0
     samples: int = 0
     sample_size: int = 0
+    checked_samples: int = 0
     bad_samples: int = 0
+    unreadable_samples: int = 0
     restore_problems: int = 0
     cells: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
@@ -76,12 +98,23 @@ class TestResult:
         return asdict(self)
 
 
+def alias_period(distances: Counter) -> int | None:
+    """Smallest wrap-around distance seen often enough to be trusted."""
+    total = sum(distances.values())
+    if not total:
+        return None
+    floor = max(4, total * 0.01)
+    good = [d for d, c in distances.items() if d > 0 and c >= floor]
+    return min(good) if good else None
+
+
 # ------------------------------------------------------------------ pattern
 class Pattern:
     def __init__(self, run_id: int, size: int):
         self.run_id = run_id
         self.size = size
         self.rnd = random.Random(run_id).randbytes(size + 65536)
+        self.aliases: Counter = Counter()
 
     def fill(self, buf: AlignedBuffer, abs_pos: int, n: int) -> None:
         r = (abs_pos // SECT * 7919) % 65536
@@ -89,8 +122,12 @@ class Pattern:
         for s in range(0, n, SECT):
             STAMP.pack_into(buf.view, s, MAGIC, self.run_id, abs_pos + s)
 
-    def compare(self, got: bytes, expected: bytes, abs_pos: int, res: TestResult,
-                valid_positions: Callable[[int], bool] | None = None) -> int:
+    def stamp_of(self, data, offset: int = 0) -> int | None:
+        """Position stamped into a sector by this run, or None if it isn't our data."""
+        magic, rid, stamp = STAMP.unpack_from(data, offset)
+        return stamp if magic == MAGIC and rid == self.run_id else None
+
+    def compare(self, got: bytes, expected: bytes, abs_pos: int, res: TestResult) -> int:
         """Count bad sectors in one buffer; classify them as aliased or garbage."""
         if got == expected:
             return 0
@@ -99,11 +136,11 @@ class Pattern:
             if got[s:s + SECT] == expected[s:s + SECT]:
                 continue
             bad += 1
-            magic, rid, stamp = STAMP.unpack_from(got, s)
             here = abs_pos + s
-            if magic == MAGIC and rid == self.run_id and stamp != here and \
-                    (valid_positions is None or valid_positions(stamp)):
+            stamp = self.stamp_of(got, s)
+            if stamp is not None and stamp != here:
                 res.aliased_sectors += 1
+                self.aliases[stamp - here] += 1
             else:
                 res.garbage_sectors += 1
             if res.first_bad_offset is None or here < res.first_bad_offset:
@@ -133,6 +170,19 @@ class _Base:
         dt = max(time.time() - t0, 1e-6)
         self.emit("progress", done=done, total=total, speed=done / dt)
 
+    def device_alive(self) -> bool:
+        return winio.device_present(self.drive.letter)
+
+    def io_error(self, e: OSError) -> None:
+        """Turn errors that are about the device (unplugged, write-protected) into the
+        matching exception. Returns normally if the error is about the data, so the
+        caller can count it as a bad area of the card."""
+        code = getattr(e, "winerror", None) or e.errno
+        if code == winio.ERROR_WRITE_PROTECT:
+            raise WriteProtected() from e
+        if code in winio.DISCONNECT_ERRORS or not self.device_alive():
+            raise DeviceDisconnected() from e
+
     def run(self) -> TestResult:
         self.res.started = datetime.now().isoformat(timespec="seconds")
         try:
@@ -140,6 +190,9 @@ class _Base:
             self.res.completed = not self.res.cancelled
         except Cancelled:
             self.res.cancelled = True
+        except DeviceDisconnected as e:
+            self.res.disconnected = True
+            self.res.fatal_error = str(e)
         except Exception as e:  # noqa: BLE001 - surfaced to the user
             self.res.fatal_error = str(e)
         finally:
@@ -186,21 +239,30 @@ class FullTest(_Base):
     def _run(self):
         res = self.res
         try:
-            if self.wipe_first:
-                self.phase("Deleting existing files", 0)
-                wipe_drive(self.drive, self.emit)
-            if os.path.isdir(self.dir):
-                shutil.rmtree(self.dir, onerror=_force_remove)
-            os.makedirs(self.dir, exist_ok=True)
+            try:
+                if self.wipe_first:
+                    self.phase("Deleting existing files", 0)
+                    wipe_drive(self.drive, self.emit)
+                if os.path.isdir(self.dir):
+                    shutil.rmtree(self.dir, onerror=_force_remove)
+                os.makedirs(self.dir, exist_ok=True)
+            except OSError as e:
+                self.io_error(e)
+                raise
 
-            fresh = winio.get_drive_info(self.drive.letter) or self.drive
+            fresh = winio.get_drive_info(self.drive.letter)
+            if fresh is None:
+                raise DeviceDisconnected()
+            if fresh.write_protected:
+                raise WriteProtected()
             res.drive = asdict(fresh)
             headroom = 64 * 2**20 if fresh.free > 2**30 else 4 * 2**20
             total = fresh.free - headroom
             total -= total % FULL_CHUNK
             if total <= 0:
                 raise RuntimeError("The card has no free space to test. Delete its files, or tick "
-                                   "'Delete existing files on the card first'.")
+                                   "'Delete all files on the card first'.")
+            res.planned_bytes = total
             res.cells = ["untested"] * MAP_CELLS
             self.cell_size = total / MAP_CELLS
             self.emit("cells", cells=list(res.cells))
@@ -215,6 +277,8 @@ class FullTest(_Base):
                         shutil.rmtree(self.dir, onerror=_force_remove)
                     break
                 except OSError:
+                    if not self.device_alive():
+                        break
                     time.sleep(1)
 
     def _cell(self, pos: int) -> int:
@@ -233,7 +297,13 @@ class FullTest(_Base):
             while off < total and not stop:
                 size = min(FILE_SIZE, total - off)
                 path = os.path.join(self.dir, f"{idx:04d}.dat")
-                h = Handle(path, write=True, create=True)
+                try:
+                    h = Handle(path, write=True, create=True)
+                except WinIOError as e:
+                    self.io_error(e)
+                    res.write_errors += 1
+                    res.notes.append(f"A test file could not be created at {winio.fmt_gb(off)}: {e}")
+                    break
                 pos = 0
                 try:
                     while pos < size:
@@ -248,6 +318,7 @@ class FullTest(_Base):
                             if e.errno in (winio.ERROR_DISK_FULL, winio.ERROR_HANDLE_DISK_FULL):
                                 res.notes.append(f"The card ran out of space after {winio.fmt_gb(off + pos)}.")
                             else:
+                                self.io_error(e)
                                 res.write_errors += 1
                                 res.notes.append(f"Write error at {winio.fmt_gb(off + pos)}: {e}")
                             stop = True
@@ -269,7 +340,6 @@ class FullTest(_Base):
         finally:
             buf.free()
         res.write_seconds = time.time() - t0
-        res.tested_bytes = off
         res.write_speed = off / res.write_seconds if res.write_seconds else 0
         return files      # cells past the last write stay "untested"
 
@@ -288,6 +358,7 @@ class FullTest(_Base):
         cell_bytes = [0.0] * MAP_CELLS       # bytes checked per map cell
         cell_badb = [0.0] * MAP_CELLS        # bad bytes per map cell
         finalized = 0                        # cells below this index have their final colour
+        all_sectors = FULL_CHUNK // SECT
 
         def account(abs_pos: int, bad_sectors: int, final: bool = False):
             nonlocal finalized
@@ -307,9 +378,30 @@ class FullTest(_Base):
                     res.cells[c] = st
                     self.emit("cell", index=c, status=st)
                 finalized += 1
+
+        def unreadable(abs_pos: int):
+            res.read_errors += 1
+            res.garbage_sectors += all_sectors
+            if res.first_bad_offset is None or abs_pos < res.first_bad_offset:
+                res.first_bad_offset = abs_pos
+
         try:
             for path, foff, fsize in files:
-                h = Handle(path, write=False)
+                try:
+                    h = Handle(path, write=False)
+                except WinIOError as e:
+                    # A file that can't even be opened usually means the card damaged its own
+                    # file system (common with wrap-around fakes). Count the whole file as bad.
+                    self.io_error(e)
+                    for pos in range(0, fsize, FULL_CHUNK):
+                        self.check_cancel()
+                        unreadable(foff + pos)
+                        res.bad_bytes += FULL_CHUNK
+                        done += FULL_CHUNK
+                        account(foff + pos, all_sectors, final=(done >= total))
+                    res.tested_bytes = done
+                    self.progress(done, total, t0)
+                    continue
                 try:
                     pos = 0
                     while pos < fsize:
@@ -321,21 +413,20 @@ class FullTest(_Base):
                             got = bytes(buf.view)
                             pat.fill(exp, abs_pos, FULL_CHUNK)
                             bad = pat.compare(got, bytes(exp.view), abs_pos, res)
-                        except WinIOError:
-                            res.read_errors += 1
-                            bad = FULL_CHUNK // SECT
-                            res.garbage_sectors += bad
-                            if res.first_bad_offset is None or abs_pos < res.first_bad_offset:
-                                res.first_bad_offset = abs_pos
+                        except WinIOError as e:
+                            self.io_error(e)            # raises if the card has gone away
+                            unreadable(abs_pos)
+                            bad = all_sectors
                             h.seek(pos + FULL_CHUNK)
                         dt = time.time() - tc
                         if bad == 0:
                             good_time += dt
                             good_bytes += FULL_CHUNK
                         res.bad_bytes += bad * SECT
-                        account(abs_pos, bad, final=(done + FULL_CHUNK >= total))
                         pos += FULL_CHUNK
                         done += FULL_CHUNK
+                        res.tested_bytes = done
+                        account(abs_pos, bad, final=(done >= total))
                         self.progress(done, total, t0)
                 finally:
                     h.close()
@@ -345,8 +436,8 @@ class FullTest(_Base):
             res.read_seconds = time.time() - t0
             res.read_speed = done / res.read_seconds if res.read_seconds else 0
             res.read_speed_good = good_bytes / good_time if good_time else 0
-            if done < total:      # cancelled part-way: only count what was checked
-                res.tested_bytes = done
+            res.alias_distances = [[d, c] for d, c in pat.aliases.most_common(10)]
+            res.alias_period = alias_period(pat.aliases)
 
 
 # ------------------------------------------------------------------ quick test
@@ -411,6 +502,13 @@ class _LockedVolume:
             self.h.close()
             raise
 
+    def alive(self) -> bool:
+        try:
+            self.h.ioctl(winio.IOCTL_DISK_GET_LENGTH_INFO, 8)
+            return True
+        except WinIOError:
+            return False
+
     def read(self, buf, pos, n):
         self.h.seek(pos)
         self.h.read(buf, n)
@@ -435,15 +533,27 @@ def restore_backup(meta: dict) -> tuple[bool, str]:
         return False, f"Insert the same card as drive {meta['letter']}: and try again."
     vol = _LockedVolume(meta["letter"])
     buf = AlignedBuffer(meta["sample_size"])
+    skip = set(meta.get("skip", []))
+    failed = 0
     try:
         with open(meta["bin"], "rb") as f:
-            for pos in meta["positions"]:
-                buf.view[:] = f.read(meta["sample_size"])
-                vol.write(buf, pos, meta["sample_size"])
+            for i, pos in enumerate(meta["positions"]):
+                data = f.read(meta["sample_size"])
+                if i in skip:
+                    continue
+                buf.view[:] = data
+                try:
+                    vol.write(buf, pos, meta["sample_size"])
+                except WinIOError:
+                    if not vol.alive():
+                        return False, "The card was disconnected while restoring. Insert it and try again."
+                    failed += 1
     finally:
         buf.free()
         vol.close()
     discard_backup(meta)
+    if failed:
+        return True, f"The card's original data was restored, except {failed} spot(s) the card would not accept."
     return True, "The card's original data was restored."
 
 
@@ -454,17 +564,33 @@ class QuickTest(_Base):
         super().__init__(drive, on_event, cancel)
         self.n = samples
         self.size = QUICK_SAMPLE_SIZE
+        self.vol: _LockedVolume | None = None
+
+    def device_alive(self) -> bool:
+        return self.vol.alive() if self.vol else winio.device_present(self.drive.letter)
+
+    def _mark(self, i: int, status: str):
+        self.res.cells[i] = status
+        self.emit("cell", index=i, status=status)
 
     def _run(self):
         if not winio.is_admin():
             raise RuntimeError("The quick test needs administrator rights.")
+        if self.drive.write_protected:
+            raise WriteProtected()
         res = self.res
-        res.samples, res.sample_size = self.n, self.size
-        vol = _LockedVolume(self.drive.letter)
+        res.sample_size = self.size
+        try:
+            vol = self.vol = _LockedVolume(self.drive.letter)
+        except WinIOError as e:
+            self.io_error(e)
+            raise
         bin_path, json_path = _backup_paths(self.run_id)
         buf = AlignedBuffer(self.size)
         exp = AlignedBuffer(self.size)
         restore_needed = False
+        pos: list[int] = []
+        unreadable: set[int] = set()
         try:
             length = vol.length
             start = min(2**20, length // 64)
@@ -472,32 +598,36 @@ class QuickTest(_Base):
             span = last - start
             pos = sorted({start + (span * i // (self.n - 1)) // SECT * SECT for i in range(self.n)})
             self.n = res.samples = len(pos)
-            pos_set = set(pos)
+            res.planned_bytes = self.n * self.size
             res.cells = ["untested"] * self.n
             self.emit("cells", cells=list(res.cells))
-            res.tested_bytes = self.n * self.size
             res.drive["partition_length"] = length
+            res.drive["sample_positions"] = pos
 
             # 1. save the original contents of every spot (kept on this PC until restored)
-            meta = {"letter": self.drive.letter, "serial": self.drive.serial, "volume_total": self.drive.total,
-                    "positions": pos, "sample_size": self.size, "bin": bin_path,
-                    "created": datetime.now().isoformat(timespec="seconds")}
             self.phase("Saving the card's original data", self.n * self.size)
             t0 = time.time()
             with open(bin_path, "wb") as f:
                 for i, p in enumerate(pos):
                     self.check_cancel()
-                    vol.read(buf, p, self.size)
+                    try:
+                        vol.read(buf, p, self.size)
+                    except WinIOError as e:
+                        self.io_error(e)
+                        unreadable.add(i)        # never written to, never restored
+                        buf.view[:] = bytes(self.size)
                     f.write(buf.view)
                     self.progress((i + 1) * self.size, self.n * self.size, t0)
                 f.flush()
                 os.fsync(f.fileno())
+            meta = {"letter": self.drive.letter, "serial": self.drive.serial, "volume_total": self.drive.total,
+                    "positions": pos, "skip": sorted(unreadable), "sample_size": self.size, "bin": bin_path,
+                    "created": datetime.now().isoformat(timespec="seconds")}
             with open(json_path, "w", encoding="utf-8") as f:
                 json.dump(meta, f)
 
             # 2. write the test pattern everywhere first, so wrap-around shows up
             pat = Pattern(self.run_id, self.size)
-            restore_needed = True
             self.phase("Writing test data", self.n * self.size)
             t0 = time.time()
             written = 0
@@ -506,15 +636,20 @@ class QuickTest(_Base):
                 if self.cancel.is_set():
                     res.cancelled = True
                     break
+                if i in unreadable:
+                    continue
                 pat.fill(buf, p, self.size)
+                restore_needed = True
                 try:
                     vol.write(buf, p, self.size)
-                except WinIOError:
+                except WinIOError as e:
+                    if e.errno == winio.ERROR_WRITE_PROTECT and written == 0:
+                        restore_needed = False   # nothing reached the card
+                    self.io_error(e)
                     res.write_errors += 1
                     write_failed.add(i)
                 written += self.size
-                res.cells[i] = "written"
-                self.emit("cell", index=i, status="written")
+                self._mark(i, "written")
                 self.progress(written, self.n * self.size, t0)
             res.write_seconds = time.time() - t0
             res.write_speed = written / res.write_seconds if res.write_seconds else 0
@@ -524,79 +659,147 @@ class QuickTest(_Base):
                 self.phase("Checking test data", self.n * self.size)
                 t0 = time.time()
                 good_t, good_n = 0.0, 0
-                first_bad_idx = None
+                all_sectors = self.size // SECT
                 for i, p in enumerate(pos):
                     if self.cancel.is_set():
                         res.cancelled = True
                         break
                     tc = time.time()
-                    try:
-                        vol.read(buf, p, self.size)
-                        pat.fill(exp, p, self.size)
-                        bad = pat.compare(bytes(buf.view), bytes(exp.view), p, res, pos_set.__contains__)
-                    except WinIOError:
+                    if i in unreadable:
                         res.read_errors += 1
-                        bad = self.size // SECT
-                        res.garbage_sectors += bad
-                        if res.first_bad_offset is None or p < res.first_bad_offset:
-                            res.first_bad_offset = p
+                        res.garbage_sectors += all_sectors
+                        bad = all_sectors
+                    else:
+                        try:
+                            vol.read(buf, p, self.size)
+                            pat.fill(exp, p, self.size)
+                            bad = pat.compare(bytes(buf.view), bytes(exp.view), p, res)
+                        except WinIOError as e:
+                            self.io_error(e)
+                            res.read_errors += 1
+                            res.garbage_sectors += all_sectors
+                            bad = all_sectors
                     if i in write_failed and bad == 0:
-                        bad = self.size // SECT
+                        bad = all_sectors
+                    res.checked_samples += 1
+                    res.tested_bytes = res.checked_samples * self.size
                     if bad == 0:
                         good_t += time.time() - tc
                         good_n += self.size
-                        st = "good"
+                        self._mark(i, "good")
                     else:
-                        res.bad_samples += 1
                         res.bad_bytes += bad * SECT
-                        st = "bad" if bad >= (self.size // SECT) * 0.98 else "partial"
-                        if first_bad_idx is None:
-                            first_bad_idx = i
-                    res.cells[i] = st
-                    self.emit("cell", index=i, status=st)
+                        self._mark(i, "bad" if bad >= all_sectors * 0.98 else "partial")
                     self.progress((i + 1) * self.size, self.n * self.size, t0)
                 res.read_seconds = time.time() - t0
-                res.read_speed = (self.n * self.size) / res.read_seconds if res.read_seconds else 0
+                res.read_speed = res.tested_bytes / res.read_seconds if res.read_seconds else 0
                 res.read_speed_good = good_n / good_t if good_t else 0
-                if first_bad_idx is not None:
-                    res.first_bad_offset = pos[first_bad_idx]
-                    res.last_good_before_bad = pos[first_bad_idx - 1] + self.size if first_bad_idx > 0 else 0
-                res.drive["sample_positions"] = pos
 
-            # 4. put the original data back
-            self._restore(vol, pos, bin_path, buf, exp, res.cells)
-            restore_needed = False
-            for p in (bin_path, json_path):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+            # 4. look for wrap-around: data written high up that lands lower down
+            if not res.cancelled:
+                self._probe_wraparound(pos, unreadable, pat)
+
+            res.unreadable_samples = len(unreadable)
+            res.bad_samples = sum(c in ("bad", "partial") for c in res.cells)
+            first_bad = next((i for i, c in enumerate(res.cells) if c in ("bad", "partial")), None)
+            if first_bad is not None:
+                res.first_bad_offset = pos[first_bad]
+                res.last_good_before_bad = pos[first_bad - 1] + self.size if first_bad > 0 else 0
+
+            # 5. put the original data back
+            if restore_needed:
+                self._restore(vol, pos, bin_path, buf, exp, unreadable)
+                restore_needed = False
         finally:
             if restore_needed:
                 try:
-                    self._restore(vol, pos, bin_path, buf, exp, res.cells)
-                    for p in (bin_path, json_path):
-                        os.remove(p)
+                    self._restore(vol, pos, bin_path, buf, exp, unreadable)
+                    restore_needed = False
                 except Exception as e:  # noqa: BLE001
                     res.notes.append(f"Original data could not be put back automatically ({e}). "
                                      "It is saved on this PC and the app will offer to restore it next time.")
+            if not restore_needed:      # restored, or nothing was ever written: the backup isn't needed
+                for p in (bin_path, json_path):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
             buf.free()
             exp.free()
             vol.close()
+            self.vol = None
 
-    def _restore(self, vol, pos, bin_path, buf, exp, cells):
+    def _probe_wraparound(self, pos: list[int], unreadable: set[int], pat: Pattern):
+        """Many fakes ignore the top address bits, so a write at position Y really lands at
+        Y mod 2^k. Read one sector at each such lower address; finding a test stamp there
+        that belongs to Y proves wrap-around and gives the real capacity."""
         res = self.res
+        probes = []
+        for i, y in enumerate(pos):
+            if i in unreadable:
+                continue
+            k = 20
+            while (1 << k) < y:
+                c = y % (1 << k)
+                if not any(p <= c < p + self.size for p in pos):
+                    probes.append(c)
+                k += 1
+        probes = sorted(set(probes))
+        if not probes:
+            return
+        self.phase("Checking for wrap-around", len(probes) * SECT)
+        t0 = time.time()
+        small = AlignedBuffer(SECT)
+        found = Counter()
+        try:
+            for j, c in enumerate(probes):
+                self.check_cancel()
+                try:
+                    self.vol.read(small, c, SECT)
+                except WinIOError as e:
+                    self.io_error(e)
+                    continue
+                stamp = pat.stamp_of(small.view)
+                if stamp is not None and stamp != c:
+                    found[stamp - c] += 1
+                if j % 64 == 0:
+                    self.progress((j + 1) * SECT, len(probes) * SECT, t0)
+        finally:
+            small.free()
+
+        everything = pat.aliases + found
+        res.alias_distances = [[d, n] for d, n in everything.most_common(10)]
+        period = min((d for d in found if d > 0), default=None) or alias_period(pat.aliases)
+        if not period:
+            return
+        res.alias_period = period
+        res.aliased_sectors += sum(found.values())
+        # Spots at or above the real capacity only "worked" by overwriting real storage.
+        for i, y in enumerate(pos):
+            if y + self.size > period and res.cells[i] == "good":
+                self._mark(i, "bad")
+                res.bad_bytes += self.size
+
+    def _restore(self, vol, pos, bin_path, buf, exp, unreadable):
+        res = self.res
+        res.restore_problems = 0
         self.phase("Restoring the card's original data", len(pos) * self.size)
         t0 = time.time()
         with open(bin_path, "rb") as f:
             for i, p in enumerate(pos):
                 original = f.read(self.size)
+                if i in unreadable:
+                    continue
                 buf.view[:] = original
-                vol.write(buf, p, self.size)
-                if cells[i] == "good":     # spots that work must hold their original data again
-                    vol.read(exp, p, self.size)
-                    if bytes(exp.view) != original:
-                        res.restore_problems += 1
+                try:
+                    vol.write(buf, p, self.size)
+                    if res.cells[i] == "good":     # spots that work must hold their original data again
+                        vol.read(exp, p, self.size)
+                        if bytes(exp.view) != original:
+                            res.restore_problems += 1
+                except WinIOError as e:
+                    self.io_error(e)               # a disconnect aborts; the backup is kept
+                    res.restore_problems += 1
                 self.progress((i + 1) * self.size, len(pos) * self.size, t0)
         if res.restore_problems:
             res.notes.append(f"{res.restore_problems} spot(s) did not read back their original data after restoring.")

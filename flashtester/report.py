@@ -69,12 +69,19 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
     """Work out the verdict and the headline numbers from a result dict."""
     d = r["drive"]
     reported = d.get("disk_size") or d.get("total") or 0
+    part_len = d.get("partition_length")
     a = {"reported": reported, "claimed": claimed_gb * GB if claimed_gb else None,
-         "round_size": bool(reported) and (reported % (1000 * 2**20) == 0 or reported % 2**30 == 0)}
+         "round_size": bool(reported) and (reported % (1000 * 2**20) == 0 or reported % 2**30 == 0),
+         "part_len": part_len,
+         # the drive letter covers only part of the device: the rest went untested
+         "partial": bool(d.get("disk_size") and part_len and part_len < 0.9 * d["disk_size"])}
     tested, bad, fb = r["tested_bytes"], r["bad_bytes"], r["first_bad_offset"]
     quick = r["mode"] == "quick"
+    period = r.get("alias_period")
+    space = part_len or d.get("total") or reported
+    a["wrap"] = bool(period) and r.get("aliased_sectors", 0) > 0 and period < space * 0.97
 
-    if r.get("fatal_error") and not tested:
+    if r.get("fatal_error") and not tested and not r.get("disconnected"):
         a.update(kind="error", label="Test could not run")
         return a
 
@@ -86,6 +93,14 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
             after = [c for c in cells[idx:] if c != "untested"]
             fake = r["bad_samples"] >= 2 and sum(c != "good" for c in after) >= 0.9 * len(after) and idx > 0
             a["first_bad_index"] = idx
+    if a["wrap"]:
+        # Wrap-around measures the real capacity directly, wherever the first error appeared.
+        fake = True
+        a["usable"] = period
+        a["usable_text"] = f"≈ {gb(period, 1)}" if quick else gb(period)
+        a["usable_range"] = (period, period)
+        a["failed"] = max(space - period, 0) if quick else max(tested - period, 0)
+    elif quick:
         if fake:
             lo, hi = r["last_good_before_bad"] or 0, fb
             a["usable"] = (lo + hi) / 2
@@ -102,12 +117,15 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
         a["usable_text"] = gb(a["usable"])
         a["failed"] = bad
 
-    if r.get("cancelled") or (r.get("fatal_error") and tested):
-        a.update(kind="incomplete", label="Test incomplete", fake_so_far=fake, bad_so_far=bad > 0)
+    if r.get("cancelled") or r.get("disconnected") or (r.get("fatal_error") and tested):
+        a.update(kind="incomplete", label="Test incomplete", fake_so_far=fake, bad_so_far=bad > 0,
+                 nothing_checked=tested == 0)
     elif fake:
         a.update(kind="fake", label="Not genuine (fake capacity)")
     elif bad or r["write_errors"] or r["read_errors"]:
         a.update(kind="faulty", label="Faulty")
+    elif a["partial"]:
+        a.update(kind="partial_pass", label="Passed for the part tested")
     else:
         a.update(kind="pass", label="Passed")
     a["claimed_mismatch"] = bool(a["claimed"]) and reported < a["claimed"] * 0.85
@@ -212,18 +230,36 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         summ = ("Each spot, from the start of the card to the end, stored its test data correctly, so the card "
                 "does not appear to be a fake-capacity card. A quick test samples the card; run a full test "
                 "to check every byte.")
+    elif kind == "partial_pass":
+        part = a["part_len"]
+        head = f"No problems found, but only {gb(part)} of the {gb(reported)} device was tested."
+        summ = ("This drive letter covers only part of the card. The rest is another partition or unformatted "
+                "space that Windows can’t reach through it, so it was not tested, and a fake card could still "
+                "pass a test of this part. To test the whole card, back up its files, reformat it as a single "
+                "partition and test it again.")
     elif kind == "fake":
         dg = 1 if quick else 2
         head = f"Not genuine. Only about {gb(a['usable'], dg)} of the {gb(reported)} the card reports actually stores data."
-        summ = (f"The card tells the computer it holds {gb(reported)}, but data saved beyond roughly "
-                f"{gb(a['usable'], dg)} is silently lost. This is the typical behaviour of a counterfeit "
-                "“fake-capacity” card: a smaller card set up to report a much larger size.")
+        if a["wrap"]:
+            summ = (f"The card tells the computer it holds {gb(reported)}, but it really has about "
+                    f"{gb(a['usable'], dg)} of memory. Data saved beyond that point “wraps around” and silently "
+                    "overwrites data stored earlier. This is the typical behaviour of a counterfeit "
+                    "“fake-capacity” card: a smaller card set up to report a much larger size.")
+        else:
+            summ = (f"The card tells the computer it holds {gb(reported)}, but data saved beyond roughly "
+                    f"{gb(a['usable'], dg)} is silently lost. This is the typical behaviour of a counterfeit "
+                    "“fake-capacity” card: a smaller card set up to report a much larger size.")
     elif kind == "faulty":
         what = f"{r['bad_samples']} of {n} spots checked" if quick else f"{size(r['bad_bytes'])} of the {gb(tested)} tested"
         head = f"Faulty. {what} could not hold data reliably."
         summ = ("The errors are not in one block at the end of the card, so this does not look like a "
                 "capacity fake. It points to failing or poor-quality memory. Data stored on this card may be "
                 "corrupted.")
+    elif kind == "incomplete" and a.get("nothing_checked"):
+        head = "The test stopped before any data was checked."
+        summ = "No conclusion can be drawn about the card yet. Run the test again and let it finish."
+        if r.get("fatal_error"):
+            summ += f" Reason: {esc(r['fatal_error'])}"
     elif kind == "incomplete":
         head = "The test stopped before it finished."
         if a.get("fake_so_far") or a.get("bad_so_far"):
@@ -240,11 +276,15 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     verdict_label = a["label"]
 
     # ---------- stat tiles
-    if quick and kind == "pass":
+    checked = r.get("checked_samples", n)
+    if kind == "incomplete" and a.get("nothing_checked"):
+        works, works_k = "—", "Checked and working"
+        fails, fails_k = "—", "Checked and failing"
+    elif quick and kind in ("pass", "partial_pass"):
         works, works_k = f"{n}/{n}", "Spots that worked"
         fails, fails_k = "0", "Spots that failed"
     elif quick and kind != "fake":
-        works, works_k = f"{n - r['bad_samples']}/{n}", "Spots that worked"
+        works, works_k = f"{checked - r['bad_samples']}/{checked}", "Spots checked that worked"
         fails, fails_k = f"{r['bad_samples']}", "Spots that failed"
     else:
         works = a.get("usable_text", "n/a")
@@ -254,10 +294,20 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         fails = size(failed) if not quick else f"≈ {gb(failed, 1)}"
         fp = f" ({pct(failed, tested)})" if tested and failed and not quick else ""
         fails_k = f"Capacity that fails{fp}"
-    good_cls = "good" if kind in ("pass",) or (works not in ("n/a",) and kind != "error") else ""
+        if kind == "incomplete":
+            works_k = works_k.replace("Capacity that works", "Checked and working")
+            fails_k = fails_k.replace("Capacity that fails", "Checked and failing")
+    good_cls = "good" if works not in ("n/a", "—") and kind != "error" else ""
     bad_cls = "bad" if kind in ("fake", "faulty") else ""
 
     # ---------- what was tested
+    planned = r.get("planned_bytes") or tested
+    if kind == "incomplete":
+        covered = f"{gb(tested)} was checked before the test stopped, out of {gb(planned)} planned"
+    elif tested > 0.97 * (d.get("total") or 1):
+        covered = f"{gb(tested)} was written and checked, which is all of the card except a small amount kept free for its file system"
+    else:
+        covered = f"{gb(tested)} was written and checked (the card’s free space; {gb(d.get('total'))} in total)"
     if quick:
         tested_html = f"""
   <p>The quick test checked {n} evenly spaced spots across the whole card, from the very start to the very
@@ -265,8 +315,9 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
   and then put the original data back. Each 4 KB block of test data carried a unique marker recording exactly
   where it was written, so storage that does not really exist shows up immediately.</p>
   <ul>
-    <li><b>Whole card covered:</b> the spots are spread over the full {gb(d.get('partition_length') or d.get('total'))}
-      the card reports, about one every {gb((d.get('partition_length') or d.get('total') or 0) / max(n, 1), 2)}.</li>
+    {f"<li><b>Only part of the card covered:</b> this drive letter covers {gb(a['part_len'])} of the {gb(reported)} device; the spots are spread over that part.</li>" if a['partial'] else
+     f"<li><b>Whole card covered:</b> the spots are spread over the full {gb(d.get('partition_length') or d.get('total'))} the card reports, about one every {gb((d.get('partition_length') or d.get('total') or 0) / max(n, 1), 2)}.</li>"}
+    <li><b>Wrap-around check:</b> addresses where data from higher up would reappear on a common type of fake were also read.</li>
     <li><b>No shortcuts:</b> the card was accessed directly, bypassing the computer’s memory cache.</li>
     <li><b>Duration:</b> {duration(r)}, including saving and restoring the original data.</li>
   </ul>"""
@@ -276,7 +327,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
   had stored it correctly. Each 4 KB block of test data carried a unique marker recording exactly where it was
   written, which makes it possible to tell real storage from storage that only pretends to exist.</p>
   <ul>
-    <li><b>Amount covered:</b> {gb(tested)} was written and checked{', which is all of the card except a small amount kept free for its file system' if tested > 0.97 * (d.get('total') or 1) else f' (the card’s free space; {gb(d.get("total"))} in total)'}.</li>
+    <li><b>Amount covered:</b> {covered}.</li>
     <li><b>No shortcuts:</b> the computer’s memory cache was bypassed, so every read came from the card itself.</li>
     <li><b>Duration:</b> {minutes(r['write_seconds'])} to write the data and {minutes(r['read_seconds'])} to read it back and compare.</li>
   </ul>"""
@@ -291,17 +342,12 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     if "p" in used: legend.append('<span><span class="sw c-p"></span>Some errors</span>')
     if "u" in used: legend.append('<span><span class="sw c-u"></span>Not tested</span>')
     marker = ""
-    if kind == "fake" or (kind == "incomplete" and a.get("fake_so_far")):
-        if quick and a.get("first_bad_index") is not None:
-            frac = a["first_bad_index"] / max(len(r["cells"]), 1)
-        elif r["first_bad_offset"] is not None and tested:
-            frac = r["first_bad_offset"] / tested
-        else:
-            frac = None
-        if frac is not None:
-            left = min(max(frac * 100 - 0.4, 0), 70)
-            marker = f'<span style="left:{left:.1f}%">↑ real storage ends here (≈ {gb(a.get("usable") or r["first_bad_offset"], 2)})</span>'
-    map_span = gb(d.get("partition_length") or d.get("total")) if quick else gb(tested)
+    span_bytes = (d.get("partition_length") or d.get("total")) if quick else planned
+    if (kind == "fake" or (kind == "incomplete" and a.get("fake_so_far"))) and a.get("usable") and span_bytes:
+        frac = a["usable"] / span_bytes
+        left = min(max(frac * 100 - 0.4, 0), 70)
+        marker = f'<span style="left:{left:.1f}%">↑ real storage ends here (≈ {gb(a["usable"], 2)})</span>'
+    map_span = gb(span_bytes)
     map_html = f"""
   <p>The map shows the card from start to end{' (each square stands for a group of the spots checked)' if quick else ', divided into 64 equal sections'}.</p>
   <div class="cells">{cells_html}</div>
@@ -310,9 +356,19 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
 
     # ---------- findings bullets
     f = []
-    if kind == "pass":
+    if kind in ("pass", "partial_pass"):
         f.append(f"<b>Everything checked out.</b> {'All ' + str(n) + ' spots' if quick else 'Every block'} read back exactly as written.")
         f.append("<b>No errors were reported</b> by the card while writing or reading.")
+    elif kind == "fake" and a["wrap"]:
+        f.append(f"<b>The card has about {gb(a['usable'])} of real memory.</b> Test data written beyond that point "
+                 "reappeared at lower addresses (“wrap-around”), overwriting what was stored there.")
+        if quick:
+            f.append(f"<b>Spots above {gb(a['usable'], 1)} only appeared to work</b>, because each one silently "
+                     "overwrote real storage lower down. They are shown as failed.")
+        else:
+            f.append("<b>Most of the test data was overwritten</b>, including data written near the start of the card, "
+                     "because data written later landed on top of it. That is why the start of the map is red even "
+                     "though the real memory is there.")
     elif kind == "fake" and not quick:
         f.append(f"<b>The first {gb(a['usable'])} works.</b> Every block in this area read back exactly as written.")
         f.append(f"<b>Beyond that, {gb(r['bad_bytes'])} failed.</b> "
@@ -337,10 +393,18 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     elif kind in ("fake", "faulty"):
         f.append("<b>The card gave no warning.</b> Every write was reported as successful, so a camera, phone or "
                  "computer would have no way of knowing data was being lost.")
-    if kind == "fake" and not quick:
+    if kind == "fake" and not quick and not a["wrap"]:
         f.append("<b>Earlier data survived.</b> The working area stayed intact after the rest of the card was filled."
                  if r["aliased_sectors"] == 0 else
                  "<b>Earlier data was overwritten</b> as the card filled up.")
+    if a["partial"] and kind != "partial_pass":
+        f.append(f"<b>Only part of the card was tested:</b> this drive letter covers {gb(a['part_len'])} of the "
+                 f"{gb(reported)} device.")
+    if r.get("disconnected"):
+        f.append("<b>The card was disconnected</b> (or the reader stopped responding) during the test, so the "
+                 "rest of the card was not checked. This is not counted against the card.")
+    if quick and r.get("unreadable_samples"):
+        f.append(f"<b>{r['unreadable_samples']} spot(s) could not be read at all</b>, so no test data was written there.")
     for note in r.get("notes", [])[:2]:
         f.append(esc(note))
     findings = "".join(f"<li>{x}</li>" for x in f)
@@ -374,6 +438,18 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                  "<b>Stop using the card for anything you want to keep.</b>",
                  "<b>If it is under warranty, contact the seller or manufacturer</b> for a replacement, with this report as evidence."]
         aside = "A card that has failed once is likely to fail again, even after reformatting."
+    elif kind == "partial_pass":
+        means = f"""
+  <p>The part of the card that was tested ({gb(a['part_len'])}) works correctly. The remaining
+  {gb(reported - (a['part_len'] or 0))} could not be reached through this drive letter, so this result can’t rule
+  out a fake card: on a fake, the missing storage is usually at the end of the card.</p>
+  <div class="callout"><b>Why this happens:</b> cards used in a Raspberry Pi, camera or other device are often
+  split into several partitions, and Windows only gives a drive letter to the ones it can read. A card that was
+  reformatted to its real size after being found to be fake looks the same.</div>"""
+        steps = ["<b>Back up anything important</b> from the card, including the parts Windows can’t read, using the device it came from.",
+                 "<b>Reformat the card as a single partition</b>, for example with Windows Disk Management or the SD Association’s SD Card Formatter.",
+                 "<b>Run the test again</b> to check the whole card."]
+        aside = ""
     elif kind == "pass":
         means = f"""
   <p>{'The card stores data across all of the space tested.' if not quick else 'The card behaves like a genuine card: storage exists right up to the end of its reported capacity.'}
@@ -387,6 +463,9 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     elif kind == "incomplete":
         means = """<p>Because the test did not finish, this report only describes the part of the card that was checked.</p>"""
         steps = ["<b>Run the test again</b> and let it finish, keeping the card connected and the computer awake."]
+        if r.get("disconnected"):
+            steps.append("<b>If the card keeps disconnecting</b>, try another USB port or card reader. A card that "
+                         "drops out on its own can also be a sign of a faulty or fake card.")
         aside = ""
     else:
         means = "<p>No conclusion can be drawn because the test could not run.</p>"
@@ -396,12 +475,15 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
 
     # ---------- technical table
     left = [("Reported size", f"{reported:,} bytes"),
-            ("Volume size", f"{d.get('total', 0):,} bytes"),
+            ("Partition size" if a["partial"] else "Volume size",
+             f"{(a['part_len'] if a['partial'] else d.get('total', 0)):,} bytes"),
             ("File system", esc(d.get("filesystem")) or "n/a"),
-            ("Tested", f"{tested:,} bytes" + (f" in {n} spots" if quick else "")),
+            ("Tested", f"{tested:,} bytes" + (f" in {r.get('checked_samples', n)} spots" if quick else "")),
             ("Failed", f"{r['bad_bytes']:,} bytes" + (f" ({r['bad_samples']} spots)" if quick else ""))]
+    wrap_txt = (f"Detected, repeats every {r['alias_period']:,} bytes" if a["wrap"] else
+                "Detected" if r["aliased_sectors"] else "None detected")
     right = [("Write / read errors", f"{r['write_errors']} / {r['read_errors']}"),
-             ("Wrap-around", "Detected" if r["aliased_sectors"] else "None detected"),
+             ("Wrap-around", wrap_txt),
              ("Avg. write speed", mbps(r["write_speed"])),
              ("Avg. read speed", mbps(r["read_speed_good"] or r["read_speed"]) + (" (working area)" if r["read_speed_good"] and r["bad_bytes"] else "")),
              ("Device", esc(" ".join(x for x in (d.get("vendor"), d.get("product")) if x)) or "n/a")]

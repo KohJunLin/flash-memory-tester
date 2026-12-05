@@ -50,11 +50,35 @@ def full_faulty():
     return base(bad_bytes=3 * 4096 * 17, first_bad_offset=2_400_000_000, garbage_sectors=51, cells=cells)
 
 
+def full_wrap():
+    """A 32 GB fake with 4 GiB of real memory that wraps around: only the last 4 GiB written survive."""
+    period = 4 * 2**30
+    tested = 33478934528
+    good_from = tested - period
+    cells = ["bad" if (i + 1) * tested / 128 <= good_from else "good" for i in range(128)]
+    return base(bad_bytes=good_from, first_bad_offset=0, aliased_sectors=good_from // 4096,
+                alias_distances=[[period * 7, 900000], [period, 120000]], alias_period=period, cells=cells)
+
+
+def partial_pass():
+    d = dict(DRIVE, total=268_435_456, partition_length=268_435_456, disk_size=31_914_983_424, filesystem="FAT32")
+    return base(drive=d, tested_bytes=200_000_000, cells=["good"] * 128, write_seconds=20, read_seconds=10)
+
+
+def disconnected():
+    cells = ["good"] * 50 + ["written"] * 78
+    return base(completed=False, disconnected=True, tested_bytes=13_000_000_000, planned_bytes=33478934528, cells=cells,
+                fatal_error="The card was disconnected during the test, or the card reader stopped responding.")
+
+
 if __name__ == "__main__":
     out = sys.argv[1]
     for name, r, brand, cap in [("fake", full_fake(), "Kingston Canvas Select Plus", 32),
                                 ("pass", full_pass(), "SanDisk Ultra", 32),
                                 ("quickfake", quick_fake(), "Kingston Canvas Select Plus", 32),
-                                ("faulty", full_faulty(), "", None)]:
+                                ("faulty", full_faulty(), "", None),
+                                ("wrap", full_wrap(), "NoName Ultra", 32),
+                                ("partial", partial_pass(), "Raspberry Pi card", 32),
+                                ("disconnected", disconnected(), "SanDisk Ultra", 32)]:
         path, a = report.save_report(r, brand, cap, folder=out)
         print(name, a["kind"], path)
