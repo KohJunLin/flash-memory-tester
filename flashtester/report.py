@@ -1,0 +1,529 @@
+"""Turns a TestResult into a two-page A4 report (HTML, printed to PDF by Edge)."""
+from __future__ import annotations
+
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from datetime import datetime
+
+from . import APP_NAME, __version__, winio
+
+GB = 1e9
+
+
+def gb(n, digits=2):
+    return winio.fmt_gb(n, digits)
+
+
+def size(n) -> str:
+    """Human-friendly decimal size that never collapses small amounts to 0.00 GB."""
+    if n is None:
+        return "?"
+    if n >= 1e9 or n == 0:
+        return gb(n)
+    if n >= 1e6:
+        return f"{n / 1e6:.1f} MB"
+    return f"{n / 1e3:.1f} KB"
+
+
+def pct(part, whole) -> str:
+    if not whole:
+        return ""
+    v = part / whole * 100
+    if 0 < v < 0.1:
+        return "<0.1%"
+    if 99.9 < v < 100:
+        return ">99.9%"
+    return f"{v:.1f}%"
+
+
+def mbps(n):
+    return f"{n / 1e6:.1f} MB/s" if n else "n/a"
+
+
+def esc(s) -> str:
+    return html.escape(str(s or ""))
+
+
+def minutes(sec: float) -> str:
+    m = round(sec / 60)
+    if m < 1:
+        return "under a minute"
+    return f"about {m} minute{'s' if m != 1 else ''}"
+
+
+def duration(r: dict) -> str:
+    try:
+        sec = (datetime.fromisoformat(r["finished"]) - datetime.fromisoformat(r["started"])).total_seconds()
+    except (KeyError, TypeError, ValueError):
+        sec = r.get("write_seconds", 0) + r.get("read_seconds", 0)
+    return minutes(sec).capitalize()
+
+
+# ----------------------------------------------------------------- verdict
+def analyse(r: dict, claimed_gb: float | None) -> dict:
+    """Work out the verdict and the headline numbers from a result dict."""
+    d = r["drive"]
+    reported = d.get("disk_size") or d.get("total") or 0
+    a = {"reported": reported, "claimed": claimed_gb * GB if claimed_gb else None,
+         "round_size": bool(reported) and (reported % (1000 * 2**20) == 0 or reported % 2**30 == 0)}
+    tested, bad, fb = r["tested_bytes"], r["bad_bytes"], r["first_bad_offset"]
+    quick = r["mode"] == "quick"
+
+    if r.get("fatal_error") and not tested:
+        a.update(kind="error", label="Test could not run")
+        return a
+
+    fake = False
+    if quick:
+        cells = r["cells"]
+        idx = next((i for i, c in enumerate(cells) if c in ("bad", "partial")), None)
+        if idx is not None:
+            after = [c for c in cells[idx:] if c != "untested"]
+            fake = r["bad_samples"] >= 2 and sum(c != "good" for c in after) >= 0.9 * len(after) and idx > 0
+            a["first_bad_index"] = idx
+        if fake:
+            lo, hi = r["last_good_before_bad"] or 0, fb
+            a["usable"] = (lo + hi) / 2
+            a["usable_text"] = f"≈ {gb(a['usable'], 1)}"
+            a["usable_range"] = (lo, hi)
+            a["failed"] = max(r["drive"].get("partition_length", reported) - a["usable"], 0)
+        else:
+            a["usable"] = None
+    else:
+        if fb is not None and tested:
+            tail = tested - fb
+            fake = bad >= 0.9 * tail and bad >= 0.01 * tested and fb < 0.97 * tested
+        a["usable"] = fb if fake else max(tested - bad, 0)
+        a["usable_text"] = gb(a["usable"])
+        a["failed"] = bad
+
+    if r.get("cancelled") or (r.get("fatal_error") and tested):
+        a.update(kind="incomplete", label="Test incomplete", fake_so_far=fake, bad_so_far=bad > 0)
+    elif fake:
+        a.update(kind="fake", label="Not genuine (fake capacity)")
+    elif bad or r["write_errors"] or r["read_errors"]:
+        a.update(kind="faulty", label="Faulty")
+    else:
+        a.update(kind="pass", label="Passed")
+    a["claimed_mismatch"] = bool(a["claimed"]) and reported < a["claimed"] * 0.85
+    return a
+
+
+# ----------------------------------------------------------------- map
+def map_cells(r: dict, n_out: int = 64) -> list[str]:
+    cells = r["cells"] or []
+    if not cells:
+        return []
+    out = []
+    for i in range(n_out):
+        grp = cells[i * len(cells) // n_out:max((i + 1) * len(cells) // n_out, i * len(cells) // n_out + 1)]
+        s = set(grp)
+        if s == {"good"}:
+            out.append("g")
+        elif s == {"bad"}:
+            out.append("b")
+        elif s <= {"untested", "written"}:
+            out.append("u")
+        elif "good" in s and s <= {"good", "untested", "written"}:
+            out.append("g")
+        elif s <= {"bad", "untested", "written"}:
+            out.append("b")
+        else:
+            out.append("p")
+    return out
+
+
+# ----------------------------------------------------------------- html
+CSS = """
+@page { size: A4 portrait; margin: 0; }
+:root { --ink:#1f2937; --muted:#5b6472; --line:#d9dee5; --navy:#1e3a5f; --good:#2f855a; --good-bg:#e8f4ee;
+        --bad:#c0392b; --bad-bg:#fbeceb; --warn:#b7791f; --warn-bg:#fdf6e7; --panel:#f5f7fa; --un:#cfd5dd; }
+* { box-sizing: border-box; }
+html, body { margin:0; padding:0; background:#fff; }
+body { font-family:"Segoe UI", Arial, sans-serif; color:var(--ink); font-size:9.6pt; line-height:1.45;
+       -webkit-print-color-adjust:exact; print-color-adjust:exact; }
+.page { width:210mm; height:297mm; padding:16mm 18mm 14mm; position:relative; overflow:hidden; break-after:page; }
+.page:last-child { break-after:auto; }
+header.top { border-bottom:2px solid var(--navy); padding-bottom:4mm; margin-bottom:5mm; }
+.eyebrow { font-size:8pt; letter-spacing:.12em; text-transform:uppercase; color:var(--muted); margin:0 0 1mm; }
+h1 { font-size:20pt; color:var(--navy); margin:0; font-weight:600; }
+.meta { margin-top:2mm; color:var(--muted); font-size:8.8pt; } .meta b { color:var(--ink); font-weight:600; }
+h2 { font-size:11.5pt; color:var(--navy); margin:5.5mm 0 1.8mm; font-weight:600; }
+p { margin:0 0 2mm; } ul { margin:0 0 2mm; padding-left:5mm; } li { margin-bottom:1.2mm; }
+.verdict { padding:4mm 5mm; border-radius:1.5mm; border-left:4px solid; }
+.verdict .label { font-size:8pt; text-transform:uppercase; letter-spacing:.1em; font-weight:700; }
+.verdict .head { font-size:14pt; font-weight:600; margin:.5mm 0 1.5mm; }
+.verdict p { margin:0; }
+.v-bad { background:var(--bad-bg); border-color:var(--bad); } .v-bad .label { color:var(--bad); } .v-bad .head { color:#7f1d1d; }
+.v-good { background:var(--good-bg); border-color:var(--good); } .v-good .label { color:var(--good); } .v-good .head { color:#1c4532; }
+.v-warn { background:var(--warn-bg); border-color:var(--warn); } .v-warn .label { color:var(--warn); } .v-warn .head { color:#744210; }
+.stats { display:grid; grid-template-columns:repeat(4,1fr); gap:3mm; margin-top:4.5mm; }
+.stat { border:1px solid var(--line); border-radius:1.5mm; padding:3mm 3.5mm; }
+.stat .v { font-size:15pt; font-weight:600; line-height:1.1; } .stat .k { font-size:8pt; color:var(--muted); margin-top:1mm; }
+.stat.good .v { color:var(--good); } .stat.bad .v { color:var(--bad); }
+.cells { display:grid; grid-template-columns:repeat(64,1fr); gap:.45mm; margin-top:2mm; }
+.cell { height:9mm; border-radius:.4mm; }
+.c-g { background:var(--good); } .c-b { background:var(--bad); } .c-p { background:var(--warn); } .c-u { background:var(--un); }
+.axis { position:relative; height:4mm; font-size:7.6pt; color:var(--muted); margin-top:1mm; }
+.axis span { position:absolute; top:0; white-space:nowrap; }
+.legend { display:flex; flex-wrap:wrap; gap:2mm 6mm; font-size:8.2pt; color:var(--muted); margin-top:1.5mm; }
+.sw { display:inline-block; width:3mm; height:3mm; border-radius:.5mm; vertical-align:-.4mm; margin-right:1.5mm; }
+.steps { counter-reset:s; list-style:none; padding:0; }
+.steps li { counter-increment:s; position:relative; padding-left:8mm; margin-bottom:2mm; }
+.steps li::before { content:counter(s); position:absolute; left:0; top:.2mm; width:5mm; height:5mm; border-radius:50%;
+  background:var(--navy); color:#fff; font-size:7.8pt; font-weight:600; text-align:center; line-height:5mm; }
+.callout { background:var(--panel); border-radius:1.5mm; padding:3.5mm 4.5mm; }
+table { width:100%; border-collapse:collapse; font-size:8.6pt; }
+th, td { text-align:left; padding:1.5mm 2mm; border-bottom:1px solid var(--line); vertical-align:top; }
+th { color:var(--muted); font-weight:600; width:38%; white-space:nowrap; }
+.two { display:grid; grid-template-columns:1fr 1fr; gap:6mm; }
+.small { font-size:8.4pt; color:var(--muted); }
+footer { position:absolute; left:18mm; right:18mm; bottom:9mm; display:flex; justify-content:space-between;
+  font-size:7.6pt; color:var(--muted); border-top:1px solid var(--line); padding-top:2mm; }
+"""
+
+
+def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str:
+    a = analyse(r, claimed_gb)
+    d = r["drive"]
+    quick = r["mode"] == "quick"
+    kind = a["kind"]
+    tested = r["tested_bytes"]
+    reported = a["reported"]
+    when = datetime.fromisoformat(r["started"]) if r.get("started") else datetime.now()
+    date_s = f"{when.day} {when:%B %Y}"
+    card = esc(brand) if brand else "Unbranded or unknown card"
+    claimed_s = f"{claimed_gb:g} GB" if claimed_gb else "Not given"
+    n = r.get("samples", 0)
+
+    # ---------- verdict box
+    vclass = {"pass": "v-good", "fake": "v-bad", "faulty": "v-bad"}.get(kind, "v-warn")
+    if kind == "pass" and not quick:
+        head = f"Passed. All {gb(tested)} of storage tested works correctly."
+        summ = ("Every byte written to the card was read back exactly as written. No sign of fake capacity "
+                "or faulty memory was found.")
+    elif kind == "pass":
+        head = f"No problems found in {n} spots checked across the whole card."
+        summ = ("Each spot, from the start of the card to the end, stored its test data correctly, so the card "
+                "does not appear to be a fake-capacity card. A quick test samples the card; run a full test "
+                "to check every byte.")
+    elif kind == "fake":
+        dg = 1 if quick else 2
+        head = f"Not genuine. Only about {gb(a['usable'], dg)} of the {gb(reported)} the card reports actually stores data."
+        summ = (f"The card tells the computer it holds {gb(reported)}, but data saved beyond roughly "
+                f"{gb(a['usable'], dg)} is silently lost. This is the typical behaviour of a counterfeit "
+                "“fake-capacity” card: a smaller card set up to report a much larger size.")
+    elif kind == "faulty":
+        what = f"{r['bad_samples']} of {n} spots checked" if quick else f"{size(r['bad_bytes'])} of the {gb(tested)} tested"
+        head = f"Faulty. {what} could not hold data reliably."
+        summ = ("The errors are not in one block at the end of the card, so this does not look like a "
+                "capacity fake. It points to failing or poor-quality memory. Data stored on this card may be "
+                "corrupted.")
+    elif kind == "incomplete":
+        head = "The test stopped before it finished."
+        if a.get("fake_so_far") or a.get("bad_so_far"):
+            summ = ("Problems were already found in the part that was checked (details below), so the card "
+                    "should not be trusted. Run the test again to completion for a full result.")
+        else:
+            summ = ("No problems were found in the part that was checked, but the rest of the card was not "
+                    "tested. Run the test again to completion for a reliable result.")
+        if r.get("fatal_error"):
+            summ += f" Reason: {esc(r['fatal_error'])}"
+    else:
+        head = "The test could not be run."
+        summ = esc(r.get("fatal_error") or "Unknown error.")
+    verdict_label = a["label"]
+
+    # ---------- stat tiles
+    if quick and kind == "pass":
+        works, works_k = f"{n}/{n}", "Spots that worked"
+        fails, fails_k = "0", "Spots that failed"
+    elif quick and kind != "fake":
+        works, works_k = f"{n - r['bad_samples']}/{n}", "Spots that worked"
+        fails, fails_k = f"{r['bad_samples']}", "Spots that failed"
+    else:
+        works = a.get("usable_text", "n/a")
+        wp = f" ({pct(a['usable'], tested)})" if (a.get("usable") is not None and tested and not quick) else ""
+        works_k = f"Capacity that works{wp}"
+        failed = a.get("failed") or 0
+        fails = size(failed) if not quick else f"≈ {gb(failed, 1)}"
+        fp = f" ({pct(failed, tested)})" if tested and failed and not quick else ""
+        fails_k = f"Capacity that fails{fp}"
+    good_cls = "good" if kind in ("pass",) or (works not in ("n/a",) and kind != "error") else ""
+    bad_cls = "bad" if kind in ("fake", "faulty") else ""
+
+    # ---------- what was tested
+    if quick:
+        tested_html = f"""
+  <p>The quick test checked {n} evenly spaced spots across the whole card, from the very start to the very
+  end. At each spot it first saved the card’s existing data, wrote 1 MB of test data, read it back to check it,
+  and then put the original data back. Each 4 KB block of test data carried a unique marker recording exactly
+  where it was written, so storage that does not really exist shows up immediately.</p>
+  <ul>
+    <li><b>Whole card covered:</b> the spots are spread over the full {gb(d.get('partition_length') or d.get('total'))}
+      the card reports, about one every {gb((d.get('partition_length') or d.get('total') or 0) / max(n, 1), 2)}.</li>
+    <li><b>No shortcuts:</b> the card was accessed directly, bypassing the computer’s memory cache.</li>
+    <li><b>Duration:</b> {duration(r)}, including saving and restoring the original data.</li>
+  </ul>"""
+    else:
+        tested_html = f"""
+  <p>The test filled the card’s free space with test data, then read every byte back to check that the card
+  had stored it correctly. Each 4 KB block of test data carried a unique marker recording exactly where it was
+  written, which makes it possible to tell real storage from storage that only pretends to exist.</p>
+  <ul>
+    <li><b>Amount covered:</b> {gb(tested)} was written and checked{', which is all of the card except a small amount kept free for its file system' if tested > 0.97 * (d.get('total') or 1) else f' (the card’s free space; {gb(d.get("total"))} in total)'}.</li>
+    <li><b>No shortcuts:</b> the computer’s memory cache was bypassed, so every read came from the card itself.</li>
+    <li><b>Duration:</b> {minutes(r['write_seconds'])} to write the data and {minutes(r['read_seconds'])} to read it back and compare.</li>
+  </ul>"""
+
+    # ---------- map
+    cells = map_cells(r)
+    cells_html = "".join(f'<div class="cell c-{c}"></div>' for c in cells)
+    used = set(cells)
+    legend = []
+    if "g" in used: legend.append('<span><span class="sw c-g"></span>Stored and read back correctly</span>')
+    if "b" in used: legend.append('<span><span class="sw c-b"></span>Data lost or wrong</span>')
+    if "p" in used: legend.append('<span><span class="sw c-p"></span>Some errors</span>')
+    if "u" in used: legend.append('<span><span class="sw c-u"></span>Not tested</span>')
+    marker = ""
+    if kind == "fake" or (kind == "incomplete" and a.get("fake_so_far")):
+        if quick and a.get("first_bad_index") is not None:
+            frac = a["first_bad_index"] / max(len(r["cells"]), 1)
+        elif r["first_bad_offset"] is not None and tested:
+            frac = r["first_bad_offset"] / tested
+        else:
+            frac = None
+        if frac is not None:
+            left = min(max(frac * 100 - 0.4, 0), 70)
+            marker = f'<span style="left:{left:.1f}%">↑ real storage ends here (≈ {gb(a.get("usable") or r["first_bad_offset"], 2)})</span>'
+    map_span = gb(d.get("partition_length") or d.get("total")) if quick else gb(tested)
+    map_html = f"""
+  <p>The map shows the card from start to end{' (each square stands for a group of the spots checked)' if quick else ', divided into 64 equal sections'}.</p>
+  <div class="cells">{cells_html}</div>
+  <div class="axis"><span style="left:0">Start of card</span>{marker}<span style="right:0">End ({map_span})</span></div>
+  <div class="legend">{''.join(legend)}</div>"""
+
+    # ---------- findings bullets
+    f = []
+    if kind == "pass":
+        f.append(f"<b>Everything checked out.</b> {'All ' + str(n) + ' spots' if quick else 'Every block'} read back exactly as written.")
+        f.append("<b>No errors were reported</b> by the card while writing or reading.")
+    elif kind == "fake" and not quick:
+        f.append(f"<b>The first {gb(a['usable'])} works.</b> Every block in this area read back exactly as written.")
+        f.append(f"<b>Beyond that, {gb(r['bad_bytes'])} failed.</b> "
+                 + ("The card returned content that did not contain the test data." if r["garbage_sectors"] >= r["aliased_sectors"]
+                    else "Data written there reappeared in other places, overwriting earlier data (“wrap-around”)."))
+    elif kind == "fake":
+        lo, hi = a["usable_range"]
+        above = len(r["cells"]) - a["first_bad_index"]
+        failed_above = sum(c != "good" for c in r["cells"][a["first_bad_index"]:])
+        share = f"all {above}" if failed_above == above else f"{failed_above} of the {above}"
+        f.append(f"<b>Real storage ends between {gb(lo)} and {gb(hi)}.</b> Every spot below that worked, and "
+                 f"{share} spots above it failed.")
+        if r["aliased_sectors"] > r["garbage_sectors"]:
+            f.append("<b>Data “wraps around”:</b> test data written high up on the card reappeared lower down, "
+                     "overwriting what was there.")
+        else:
+            f.append("<b>Data is thrown away:</b> spots above the limit returned content that did not contain the test data.")
+    elif kind == "faulty":
+        f.append(f"<b>Errors were found in {'%d of %d spots' % (r['bad_samples'], n) if quick else size(r['bad_bytes']) + ' of data'}</b>, spread across the card rather than in one block at the end.")
+    if r["write_errors"] or r["read_errors"]:
+        f.append(f"<b>The card reported {r['write_errors']} write error(s) and {r['read_errors']} read error(s).</b>")
+    elif kind in ("fake", "faulty"):
+        f.append("<b>The card gave no warning.</b> Every write was reported as successful, so a camera, phone or "
+                 "computer would have no way of knowing data was being lost.")
+    if kind == "fake" and not quick:
+        f.append("<b>Earlier data survived.</b> The working area stayed intact after the rest of the card was filled."
+                 if r["aliased_sectors"] == 0 else
+                 "<b>Earlier data was overwritten</b> as the card filled up.")
+    for note in r.get("notes", [])[:2]:
+        f.append(esc(note))
+    findings = "".join(f"<li>{x}</li>" for x in f)
+
+    # ---------- what it means / next steps
+    if kind == "fake":
+        means = f"""
+  <p>The card is not what it claims to be: a genuine card stores data across its full reported capacity, and
+  this one stores only about {a['usable'] / reported * 100 if reported else 0:.0f}% of it.</p>
+  <ul>
+    {'<li><b>A suspiciously round size.</b> The card reports exactly ' + f"{reported:,}" + f' bytes ({reported // 2**20:,} MiB), a round figure typical of tampered cards. Genuine cards usually report slightly less than their label.</li>' if a['round_size'] else ''}
+    <li><b>Real storage of about {gb(a['usable'], 0)}.</b> This matches a common, inexpensive card size of the kind used in counterfeits.</li>
+    <li><b>Silent data loss.</b> A failing genuine card normally reports errors or becomes read-only. This card accepts data and quietly loses it, which is how fake-capacity cards behave.</li>
+  </ul>
+  <div class="callout"><b>The practical risk:</b> the card will seem to work normally until about {gb(a['usable'], 0)}
+  has been stored. After that, new photos, videos or files will appear to save but will be corrupted or empty when
+  opened, and the card’s record of its files can be damaged, putting earlier files at risk too.</div>"""
+        steps = ["<b>Stop using the card for anything you want to keep.</b>",
+                 "<b>Ask the seller for a refund</b> and report the listing as counterfeit. Keep this report, the packaging and proof of purchase as evidence.",
+                 (f"<b>Optionally, contact {esc(brand.split()[0])}’s customer support</b> with photos of the card and packaging; they can confirm whether it is genuine." if brand else
+                  "<b>Optionally, contact the brand’s customer support</b> with photos of the card and packaging; they can confirm whether it is genuine."),
+                 "<b>Buy replacements from authorised retailers</b>, be wary of prices far below the usual market price, and test new cards before trusting them."]
+        aside = "The card could be reformatted to use only its real capacity, but memory used in counterfeit cards is often low quality, so this is not recommended for anything important."
+    elif kind == "faulty":
+        means = """
+  <p>The card’s capacity looks real, but parts of its memory do not store data reliably. This usually means
+  the memory is wearing out, was damaged, or is of poor quality.</p>
+  <div class="callout"><b>The practical risk:</b> files stored on this card may be silently corrupted. Problems
+  like this often get worse over time.</div>"""
+        steps = ["<b>Copy anything important off the card</b> and check the copies open correctly.",
+                 "<b>Stop using the card for anything you want to keep.</b>",
+                 "<b>If it is under warranty, contact the seller or manufacturer</b> for a replacement, with this report as evidence."]
+        aside = "A card that has failed once is likely to fail again, even after reformatting."
+    elif kind == "pass":
+        means = f"""
+  <p>{'The card stores data across all of the space tested.' if not quick else 'The card behaves like a genuine card: storage exists right up to the end of its reported capacity.'}
+  It shows none of the signs of a fake-capacity card, and no faulty memory was detected{' in the spots checked' if quick else ''}.</p>
+  <div class="callout"><b>Keep in mind:</b> a pass shows the card works today. All flash memory wears out
+  eventually, so keep backups of anything important.</div>"""
+        steps = (["<b>The card can be used normally.</b>",
+                  "<b>For complete certainty, run a full test</b>, which checks every byte (it takes much longer)."] if quick else
+                 ["<b>The card can be used normally.</b>", "<b>Keep backups</b> of important photos and files, as with any storage."])
+        aside = ""
+    elif kind == "incomplete":
+        means = """<p>Because the test did not finish, this report only describes the part of the card that was checked.</p>"""
+        steps = ["<b>Run the test again</b> and let it finish, keeping the card connected and the computer awake."]
+        aside = ""
+    else:
+        means = "<p>No conclusion can be drawn because the test could not run.</p>"
+        steps = ["<b>Check the card is inserted properly</b> and not write-protected, then try again."]
+        aside = ""
+    steps_html = "".join(f"<li>{s}</li>" for s in steps)
+
+    # ---------- technical table
+    left = [("Reported size", f"{reported:,} bytes"),
+            ("Volume size", f"{d.get('total', 0):,} bytes"),
+            ("File system", esc(d.get("filesystem")) or "n/a"),
+            ("Tested", f"{tested:,} bytes" + (f" in {n} spots" if quick else "")),
+            ("Failed", f"{r['bad_bytes']:,} bytes" + (f" ({r['bad_samples']} spots)" if quick else ""))]
+    right = [("Write / read errors", f"{r['write_errors']} / {r['read_errors']}"),
+             ("Wrap-around", "Detected" if r["aliased_sectors"] else "None detected"),
+             ("Avg. write speed", mbps(r["write_speed"])),
+             ("Avg. read speed", mbps(r["read_speed_good"] or r["read_speed"]) + (" (working area)" if r["read_speed_good"] and r["bad_bytes"] else "")),
+             ("Device", esc(" ".join(x for x in (d.get("vendor"), d.get("product")) if x)) or "n/a")]
+    tbl = lambda rows: "".join(f"<tr><th>{k}</th><td>{v}</td></tr>" for k, v in rows)
+
+    if quick:
+        method = ("The quick test follows the approach of tools such as ValiDrive. With administrator rights the card was "
+                  "locked for exclusive use, the original data at each spot was saved to the computer, test data stamped with a unique "
+                  "run identifier and its position was written to every spot, then all spots were read back directly (no cache) and "
+                  "compared byte for byte. Finally the original data was restored. Because it samples the card, a quick test can miss "
+                  "small faulty areas between spots; the full test checks everything.")
+    else:
+        method = ("The full test follows the approach of established tools such as H2testw and F3. Every 4 KB block of test data was "
+                  "stamped with a unique test-run identifier and its position, written to files filling the card’s free space, then "
+                  "read back with the system cache disabled and compared byte for byte. A failed block carrying another block’s stamp "
+                  "means data is being overwritten; one with no valid stamp means it was never stored. Speeds may be limited by the "
+                  "card reader, so they are not used as evidence. Existing files on the card are not touched.")
+    method += f" Report produced by {APP_NAME} {__version__}."
+
+    footer_l = f"{APP_NAME} report · {card} · {date_s}"
+    claim_txt = f" (label says {claimed_s})" if claimed_gb else ""
+
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Storage Card Test Report</title><style>{CSS}</style></head>
+<body>
+<section class="page">
+  <header class="top">
+    <p class="eyebrow">Storage card test</p>
+    <h1>Storage Card Test Report</h1>
+    <div class="meta">Card: <b>{card}</b>{esc(claim_txt)} &nbsp;·&nbsp; Tested <b>{date_s}</b> &nbsp;·&nbsp; {'Quick test (sampled)' if quick else 'Full write and read-back test'}</div>
+  </header>
+  <div class="verdict {vclass}"><div class="label">Verdict: {esc(verdict_label)}</div>
+    <div class="head">{head}</div><p>{summ}</p></div>
+  <div class="stats">
+    <div class="stat"><div class="v">{claimed_s if claimed_gb else '—'}</div><div class="k">Capacity on the label</div></div>
+    <div class="stat"><div class="v">{gb(reported)}</div><div class="k">Capacity the card reports to the computer</div></div>
+    <div class="stat {good_cls}"><div class="v">{works}</div><div class="k">{works_k}</div></div>
+    <div class="stat {bad_cls}"><div class="v">{fails}</div><div class="k">{fails_k}</div></div>
+  </div>
+  <h2>What was tested</h2>{tested_html}
+  <h2>What was found</h2>{map_html}
+  <ul style="margin-top:3mm">{findings}</ul>
+  <footer><span>{footer_l}</span><span>Page 1 of 2</span></footer>
+</section>
+<section class="page">
+  <h2 style="margin-top:0">What this means</h2>{means}
+  <h2>Recommended next steps</h2><ol class="steps">{steps_html}</ol>
+  {f'<p class="small">{aside}</p>' if aside else ''}
+  <h2>Technical details</h2>
+  <div class="two"><table>{tbl(left)}</table><table>{tbl(right)}</table></div>
+  <h2>About the method</h2><p class="small">{method}</p>
+  <footer><span>{footer_l}</span><span>Page 2 of 2</span></footer>
+</section>
+</body></html>"""
+
+
+# ----------------------------------------------------------------- pdf
+def find_edge() -> str | None:
+    for base in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")):
+        if base:
+            p = os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe")
+            if os.path.isfile(p):
+                return p
+    return shutil.which("msedge")
+
+
+def html_to_pdf(html_path: str, pdf_path: str) -> bool:
+    edge = find_edge()
+    if not edge:
+        return False
+    uri = "file:///" + os.path.abspath(html_path).replace("\\", "/").replace(" ", "%20")
+    for extra in ([], ["--no-sandbox"]):        # elevated processes may need --no-sandbox
+        profile = tempfile.mkdtemp(prefix="fmt-edge-")
+        try:
+            if os.path.exists(pdf_path):
+                os.remove(pdf_path)
+            subprocess.run([edge, "--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
+                            f"--user-data-dir={profile}", "--no-pdf-header-footer", *extra,
+                            f"--print-to-pdf={pdf_path}", uri],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90,
+                           creationflags=0x08000000)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            shutil.rmtree(profile, ignore_errors=True)
+        if os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 1000:
+            return True
+    return False
+
+
+def reports_folder() -> str:
+    p = os.path.join(winio.documents_folder(), "Flash Tester Reports")
+    os.makedirs(p, exist_ok=True)
+    return p
+
+
+def save_report(result: dict, brand: str = "", claimed_gb: float | None = None,
+                folder: str | None = None) -> tuple[str, dict]:
+    """Write the PDF (or HTML if Edge is unavailable) plus raw JSON. Returns (path, analysis)."""
+    folder = folder or reports_folder()
+    a = analyse(result, claimed_gb)
+    stamp = datetime.fromisoformat(result["started"]).strftime("%Y-%m-%d %H%M") if result.get("started") else \
+        datetime.now().strftime("%Y-%m-%d %H%M")
+    kind = "quick test" if result["mode"] == "quick" else "full test"
+    name = re.sub(r'[<>:"/\\|?*]+', "", f"{stamp} {brand or 'Card'} ({kind}) - {a['label']}").strip()[:120]
+    base_name, k = name, 2
+    while os.path.exists(os.path.join(folder, name + ".pdf")):
+        name = f"{base_name} ({k})"
+        k += 1
+    raw_dir = os.path.join(folder, "Raw data")
+    os.makedirs(raw_dir, exist_ok=True)
+    with open(os.path.join(raw_dir, name + ".json"), "w", encoding="utf-8") as f:
+        json.dump({"brand": brand, "claimed_gb": claimed_gb, "verdict": a["label"], "result": result}, f, indent=1)
+
+    page = build_html(result, brand, claimed_gb)
+    tmp_html = os.path.join(tempfile.gettempdir(), f"fmt-report-{os.getpid()}.html")
+    with open(tmp_html, "w", encoding="utf-8") as f:
+        f.write(page)
+    pdf = os.path.join(folder, name + ".pdf")
+    if html_to_pdf(tmp_html, pdf):
+        os.remove(tmp_html)
+        return pdf, a
+    html_out = os.path.join(folder, name + ".html")
+    shutil.move(tmp_html, html_out)
+    return html_out, a

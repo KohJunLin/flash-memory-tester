@@ -1,0 +1,288 @@
+"""Thin ctypes layer over the Win32 calls the tester needs: drive discovery,
+unbuffered file/volume I/O, volume locking, and a few shell helpers."""
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes as wt
+import os
+import struct
+import subprocess
+import sys
+from dataclasses import dataclass, field
+
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+FILE_SHARE_READ = 1
+FILE_SHARE_WRITE = 2
+CREATE_ALWAYS = 2
+OPEN_EXISTING = 3
+FILE_FLAG_NO_BUFFERING = 0x20000000
+FILE_FLAG_WRITE_THROUGH = 0x80000000
+DRIVE_REMOVABLE = 2
+ERROR_DISK_FULL = 112
+ERROR_HANDLE_DISK_FULL = 39
+
+IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400
+IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS = 0x00560000
+IOCTL_DISK_GET_DRIVE_GEOMETRY_EX = 0x000700A0
+IOCTL_DISK_GET_LENGTH_INFO = 0x0007405C
+FSCTL_LOCK_VOLUME = 0x00090018
+FSCTL_UNLOCK_VOLUME = 0x0009001C
+FSCTL_DISMOUNT_VOLUME = 0x00090020
+FSCTL_ALLOW_EXTENDED_DASD_IO = 0x00090083
+
+INVALID_HANDLE = ctypes.c_void_p(-1).value
+
+k32.CreateFileW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.c_void_p, wt.DWORD, wt.DWORD, wt.HANDLE]
+k32.CreateFileW.restype = ctypes.c_void_p
+k32.WriteFile.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.c_void_p]
+k32.ReadFile.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.c_void_p]
+k32.CloseHandle.argtypes = [ctypes.c_void_p]
+k32.SetFilePointerEx.argtypes = [ctypes.c_void_p, ctypes.c_longlong, ctypes.POINTER(ctypes.c_longlong), wt.DWORD]
+k32.DeviceIoControl.argtypes = [ctypes.c_void_p, wt.DWORD, ctypes.c_void_p, wt.DWORD, ctypes.c_void_p, wt.DWORD,
+                                ctypes.POINTER(wt.DWORD), ctypes.c_void_p]
+k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wt.DWORD, wt.DWORD]
+k32.VirtualAlloc.restype = ctypes.c_void_p
+k32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wt.DWORD]
+k32.GetDriveTypeW.argtypes = [wt.LPCWSTR]
+k32.GetDiskFreeSpaceExW.argtypes = [wt.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+k32.GetVolumeInformationW.argtypes = [wt.LPCWSTR, wt.LPWSTR, wt.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+                                      ctypes.c_void_p, wt.LPWSTR, wt.DWORD]
+
+
+class WinIOError(OSError):
+    pass
+
+
+def _err(msg: str) -> WinIOError:
+    code = ctypes.get_last_error()
+    return WinIOError(code, f"{msg} (Windows error {code}: {ctypes.FormatError(code).strip()})")
+
+
+# ---------------------------------------------------------------- buffers
+class AlignedBuffer:
+    """Page-aligned memory, as unbuffered I/O requires."""
+
+    def __init__(self, size: int):
+        self.size = size
+        self.addr = k32.VirtualAlloc(None, size, 0x3000, 0x04)
+        if not self.addr:
+            raise _err("Could not allocate I/O buffer")
+        self.view = memoryview((ctypes.c_char * size).from_address(self.addr)).cast("B")
+
+    def free(self):
+        if self.addr:
+            self.view.release()
+            k32.VirtualFree(self.addr, 0, 0x8000)
+            self.addr = None
+
+
+# ---------------------------------------------------------------- handles
+class Handle:
+    def __init__(self, path: str, write: bool, create: bool = False, share: int = 0):
+        access = GENERIC_READ | (GENERIC_WRITE if write else 0)
+        disp = CREATE_ALWAYS if create else OPEN_EXISTING
+        flags = FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH
+        h = k32.CreateFileW(path, access, share, None, disp, flags, None)
+        if h is None or h == INVALID_HANDLE:
+            raise _err(f"Could not open {path}")
+        self.h = h
+        self.path = path
+
+    def write(self, buf: AlignedBuffer, n: int) -> None:
+        done = wt.DWORD()
+        if not k32.WriteFile(self.h, buf.addr, n, ctypes.byref(done), None) or done.value != n:
+            raise _err("Write failed")
+
+    def read(self, buf: AlignedBuffer, n: int) -> None:
+        done = wt.DWORD()
+        if not k32.ReadFile(self.h, buf.addr, n, ctypes.byref(done), None) or done.value != n:
+            raise _err("Read failed")
+
+    def seek(self, offset: int) -> None:
+        if not k32.SetFilePointerEx(self.h, offset, None, 0):
+            raise _err("Seek failed")
+
+    def ioctl(self, code: int, out_size: int = 0, inp: bytes | None = None) -> bytes:
+        out = ctypes.create_string_buffer(out_size) if out_size else None
+        ret = wt.DWORD()
+        in_buf = ctypes.create_string_buffer(inp, len(inp)) if inp else None
+        ok = k32.DeviceIoControl(self.h, code, in_buf, len(inp) if inp else 0,
+                                 out, out_size, ctypes.byref(ret), None)
+        if not ok:
+            raise _err(f"Device control 0x{code:X} failed")
+        return out.raw[:ret.value] if out else b""
+
+    def close(self):
+        if self.h:
+            k32.CloseHandle(self.h)
+            self.h = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+
+def _query_handle(path: str):
+    """Open a device with no data access; enough for informational IOCTLs."""
+    h = k32.CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, 0, None)
+    if h is None or h == INVALID_HANDLE:
+        return None
+    obj = Handle.__new__(Handle)
+    obj.h, obj.path = h, path
+    return obj
+
+
+# ---------------------------------------------------------------- drives
+@dataclass
+class DriveInfo:
+    letter: str                 # "E"
+    label: str = ""
+    filesystem: str = ""
+    total: int = 0              # volume size (bytes)
+    free: int = 0
+    disk_number: int | None = None
+    disk_size: int | None = None        # whole device as reported to Windows
+    partition_offset: int | None = None
+    vendor: str = ""
+    product: str = ""
+    serial: str = ""
+    bus: str = ""
+    entries: list[str] = field(default_factory=list)   # top-level files/folders
+
+    @property
+    def root(self) -> str:
+        return f"{self.letter}:\\"
+
+    @property
+    def device_name(self) -> str:
+        return " ".join(p for p in (self.vendor, self.product) if p).strip() or "Unknown device"
+
+    def describe(self) -> str:
+        lab = self.label or "no label"
+        return f"{self.letter}:  {lab}  ·  {fmt_gb(self.total)}  ·  {self.filesystem or '?'}  ·  {self.device_name}"
+
+
+BUS_TYPES = {1: "SCSI", 2: "ATAPI", 3: "ATA", 4: "IEEE 1394", 5: "SSA", 6: "Fibre", 7: "USB", 8: "RAID",
+             9: "iSCSI", 10: "SAS", 11: "SATA", 12: "SD", 13: "MMC", 17: "NVMe", 18: "SCM", 19: "UFS"}
+
+
+def fmt_gb(n: int | float | None, digits: int = 2) -> str:
+    if n is None:
+        return "?"
+    return f"{n / 1e9:.{digits}f} GB"
+
+
+def system_drive_letter() -> str:
+    return os.environ.get("SystemDrive", "C:")[0].upper()
+
+
+def list_removable_drives() -> list[DriveInfo]:
+    mask = k32.GetLogicalDrives()
+    sysd = system_drive_letter()
+    out = []
+    for i in range(26):
+        if not mask & (1 << i):
+            continue
+        letter = chr(65 + i)
+        if letter == sysd:
+            continue
+        if k32.GetDriveTypeW(f"{letter}:\\") != DRIVE_REMOVABLE:
+            continue
+        info = get_drive_info(letter)
+        if info is not None:
+            out.append(info)
+    return out
+
+
+def get_drive_info(letter: str) -> DriveInfo | None:
+    root = f"{letter}:\\"
+    label = ctypes.create_unicode_buffer(261)
+    fs = ctypes.create_unicode_buffer(261)
+    if not k32.GetVolumeInformationW(root, label, 261, None, None, None, fs, 261):
+        return None   # no media inserted / unreadable
+    total, free = ctypes.c_ulonglong(), ctypes.c_ulonglong()
+    k32.GetDiskFreeSpaceExW(root, None, ctypes.byref(total), ctypes.byref(free))
+    info = DriveInfo(letter=letter, label=label.value, filesystem=fs.value, total=total.value, free=free.value)
+    try:
+        info.entries = sorted(e for e in os.listdir(root) if e.lower() != "system volume information")
+    except OSError:
+        pass
+
+    vol = _query_handle(f"\\\\.\\{letter}:")
+    if vol:
+        try:
+            raw = vol.ioctl(IOCTL_STORAGE_QUERY_PROPERTY, 1024, struct.pack("<II4x", 0, 0))
+            _, _, _, _, _, _, ven, prod, _, ser, bus, _ = struct.unpack_from("<IIBBBBIIIIII", raw)
+
+            def s(off):
+                if not off or off >= len(raw):
+                    return ""
+                return raw[off:raw.index(b"\0", off)].decode("ascii", "replace").strip()
+            info.vendor, info.product, info.serial = s(ven).rstrip("-"), s(prod), s(ser)
+            info.bus = BUS_TYPES.get(bus, "")
+        except (WinIOError, ValueError, struct.error):
+            pass
+        try:
+            raw = vol.ioctl(IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, 64)
+            n, = struct.unpack_from("<I", raw)
+            if n >= 1:
+                disk, start, _length = struct.unpack_from("<I4xqq", raw, 8)
+                info.disk_number, info.partition_offset = disk, start
+        except (WinIOError, struct.error):
+            pass
+        vol.close()
+
+    if info.disk_number is not None:
+        disk = _query_handle(f"\\\\.\\PhysicalDrive{info.disk_number}")
+        if disk:
+            try:
+                raw = disk.ioctl(IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, 256)
+                info.disk_size, = struct.unpack_from("<q", raw, 24)
+            except (WinIOError, struct.error):
+                pass
+            disk.close()
+    return info
+
+
+# ---------------------------------------------------------------- misc shell helpers
+def is_admin() -> bool:
+    try:
+        return bool(shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def relaunch_as_admin(extra_args: list[str] | None = None) -> bool:
+    """Start this program again with a UAC prompt. Returns True if launched."""
+    if getattr(sys, "frozen", False):
+        exe, params = sys.executable, list(sys.argv[1:])
+    else:
+        exe = sys.executable.replace("python.exe", "pythonw.exe")
+        params = [os.path.abspath(sys.argv[0])] + sys.argv[1:]
+    params += extra_args or []
+    arg = subprocess.list2cmdline(params)
+    shell32.ShellExecuteW.argtypes = [wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, ctypes.c_int]
+    shell32.ShellExecuteW.restype = ctypes.c_void_p
+    r = shell32.ShellExecuteW(None, "runas", exe, arg, None, 1)
+    return (r or 0) > 32
+
+
+def documents_folder() -> str:
+    buf = ctypes.create_unicode_buffer(260)
+    shell32.SHGetFolderPathW.argtypes = [wt.HWND, ctypes.c_int, wt.HANDLE, wt.DWORD, wt.LPWSTR]
+    if shell32.SHGetFolderPathW(None, 5, None, 0, buf) == 0 and buf.value:
+        return buf.value
+    return os.path.join(os.path.expanduser("~"), "Documents")
+
+
+def app_data_folder() -> str:
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    path = os.path.join(base, "FlashMemoryTester")
+    os.makedirs(path, exist_ok=True)
+    return path

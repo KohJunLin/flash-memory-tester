@@ -1,0 +1,526 @@
+"""Tkinter front end: pick a card, choose quick/full test, watch progress, get a PDF report."""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import os
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+from . import APP_NAME, __version__, engine, report, winio
+
+COLORS = {"untested": "#d5dbe3", "written": "#8fb3d9", "good": "#2f855a", "bad": "#c0392b", "partial": "#d69e2e"}
+VERDICT_COLORS = {"pass": "#2f855a", "fake": "#c0392b", "faulty": "#c0392b", "incomplete": "#b7791f", "error": "#b7791f"}
+ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+
+
+def keep_awake(on: bool):
+    try:
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0))
+    except Exception:
+        pass
+
+
+def fmt_time(sec: float) -> str:
+    sec = int(sec)
+    if sec < 60:
+        return "under a minute"
+    h, m = divmod(sec // 60, 60)
+    return f"{h} h {m} min" if h else f"{m} min"
+
+
+class App(tk.Tk):
+    def __init__(self, args):
+        super().__init__()
+        self.title(f"{APP_NAME}{' (Administrator)' if winio.is_admin() else ''}")
+        self.configure(bg="#ffffff")
+        self._set_icon()
+        self._style()
+
+        self.drives: list[winio.DriveInfo] = []
+        self.events: queue.Queue = queue.Queue()
+        self.cancel = threading.Event()
+        self.worker: threading.Thread | None = None
+        self.cells: list[str] = []
+        self.phase_total = 0
+        self.phase_name = ""
+        self.last_report: str | None = None
+        self.drive_mask = None
+        self.closing = False
+
+        self.mode = tk.StringVar(value="quick" if args.quick else ("full" if args.full else "quick"))
+        self.wipe = tk.BooleanVar(value=False)
+        self.brand = tk.StringVar(value=args.brand or "")
+        self.capacity = tk.StringVar(value=args.capacity or "")
+        self.drive_choice = tk.StringVar()
+
+        self._build()
+        self.refresh_drives(select=args.drive)
+        self.update_idletasks()
+        w = max(self.winfo_reqwidth(), int(self.winfo_fpixels("1i") * 8.4))
+        h = self.winfo_reqheight()
+        self.minsize(w, h)
+        self.geometry(f"{w}x{h}")
+        self.after(150, self._pump)
+        self.after(3000, self._watch_drives)
+        self.after(400, self._check_backups)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        if args.autostart and args.drive:
+            self.after(800, self.start)
+
+    # ------------------------------------------------------------ layout
+    def _set_icon(self):
+        base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        ico = os.path.join(base, "assets", "icon.ico")
+        if os.path.exists(ico):
+            try:
+                self.iconbitmap(default=ico)
+            except tk.TclError:
+                pass
+
+    def _style(self):
+        st = ttk.Style(self)
+        try:
+            st.theme_use("vista")
+        except tk.TclError:
+            pass
+        base = ("Segoe UI", 10)
+        st.configure(".", font=base, background="#ffffff")
+        st.configure("TFrame", background="#ffffff")
+        st.configure("TLabel", background="#ffffff", foreground="#1f2937")
+        st.configure("TRadiobutton", background="#ffffff")
+        st.configure("TCheckbutton", background="#ffffff")
+        st.configure("Title.TLabel", font=("Segoe UI Semibold", 17), foreground="#1e3a5f")
+        st.configure("Sub.TLabel", foreground="#5b6472")
+        st.configure("Section.TLabel", font=("Segoe UI Semibold", 11), foreground="#1e3a5f")
+        st.configure("Hint.TLabel", foreground="#5b6472", font=("Segoe UI", 9))
+        st.configure("Warn.TLabel", foreground="#9a5b00", font=("Segoe UI", 9))
+        st.configure("Verdict.TLabel", font=("Segoe UI Semibold", 13))
+        st.configure("Accent.TButton", font=("Segoe UI Semibold", 10), padding=(16, 6))
+        st.configure("TButton", padding=(10, 4))
+
+    def _section(self, parent, text):
+        ttk.Label(parent, text=text, style="Section.TLabel").pack(anchor="w", pady=(14, 4))
+
+    def _build(self):
+        outer = ttk.Frame(self, padding=(22, 16, 22, 16))
+        outer.pack(fill="both", expand=True)
+        self.outer = outer
+
+        ttk.Label(outer, text=APP_NAME, style="Title.TLabel").pack(anchor="w")
+        ttk.Label(outer, text="Checks SD cards and USB drives for fake capacity and faulty memory, "
+                              "then writes a PDF report.", style="Sub.TLabel").pack(anchor="w")
+
+        # card
+        self._section(outer, "1.  Card to test")
+        row = ttk.Frame(outer)
+        row.pack(fill="x")
+        self.drive_box = ttk.Combobox(row, textvariable=self.drive_choice, state="readonly")
+        self.drive_box.pack(side="left", fill="x", expand=True)
+        self.drive_box.bind("<<ComboboxSelected>>", lambda e: self._update_drive_info())
+        self.refresh_btn = ttk.Button(row, text="Refresh", command=self.refresh_drives)
+        self.refresh_btn.pack(side="left", padx=(8, 0))
+        self.drive_info = ttk.Label(outer, text="", style="Hint.TLabel")
+        self.drive_info.pack(anchor="w", pady=(4, 0))
+
+        # label
+        self._section(outer, "2.  What does the card’s label say?  (optional, used in the report)")
+        row = ttk.Frame(outer)
+        row.pack(fill="x")
+        ttk.Label(row, text="Brand and model").pack(side="left")
+        self.brand_entry = ttk.Entry(row, textvariable=self.brand, width=34)
+        self.brand_entry.pack(side="left", padx=(8, 18))
+        ttk.Label(row, text="Capacity").pack(side="left")
+        self.cap_entry = ttk.Entry(row, textvariable=self.capacity, width=7)
+        self.cap_entry.pack(side="left", padx=(8, 4))
+        ttk.Label(row, text="GB").pack(side="left")
+
+        # mode
+        self._section(outer, "3.  Type of test")
+        self.quick_rb = ttk.Radiobutton(outer, text="Quick test: about 2–5 minutes", value="quick",
+                                        variable=self.mode, command=self._update_mode)
+        self.quick_rb.pack(anchor="w")
+        ttk.Label(outer, text="Checks 256 spots spread over the whole card and puts the original data back. "
+                              "Spots fake capacity reliably. Windows will ask for administrator permission.",
+                  style="Hint.TLabel", wraplength=740).pack(anchor="w", padx=(22, 0))
+        self.full_rb = ttk.Radiobutton(outer, text="Full test: checks every byte", value="full",
+                                       variable=self.mode, command=self._update_mode)
+        self.full_rb.pack(anchor="w", pady=(6, 0))
+        self.full_hint = ttk.Label(outer, text="", style="Hint.TLabel", wraplength=740)
+        self.full_hint.pack(anchor="w", padx=(22, 0))
+        self.wipe_cb = ttk.Checkbutton(outer, text="Delete all files on the card first, so the whole card is tested",
+                                       variable=self.wipe, command=self._update_drive_info)
+        self.wipe_cb.pack(anchor="w", padx=(22, 0), pady=(2, 0))
+
+        # actions
+        row = ttk.Frame(outer)
+        row.pack(fill="x", pady=(16, 0))
+        self.start_btn = ttk.Button(row, text="Start test", style="Accent.TButton", command=self.start)
+        self.start_btn.pack(side="left")
+        self.cancel_btn = ttk.Button(row, text="Cancel", command=self.request_cancel, state="disabled")
+        self.cancel_btn.pack(side="left", padx=(8, 0))
+        self.folder_btn = ttk.Button(row, text="Open reports folder", command=self.open_folder)
+        self.folder_btn.pack(side="right")
+
+        # progress
+        self._section(outer, "Progress")
+        self.phase_lbl = ttk.Label(outer, text="Ready.")
+        self.phase_lbl.pack(anchor="w")
+        self.bar = ttk.Progressbar(outer, mode="determinate", maximum=1000)
+        self.bar.pack(fill="x", pady=(4, 2))
+        self.detail_lbl = ttk.Label(outer, text="", style="Hint.TLabel")
+        self.detail_lbl.pack(anchor="w")
+        self.map_h = int(self.winfo_fpixels("0.85i"))
+        self.canvas = tk.Canvas(outer, height=self.map_h, bg="#ffffff", highlightthickness=0)
+        self.canvas.pack(fill="x", pady=(8, 2))
+        self.canvas.bind("<Configure>", lambda e: self._draw_map())
+        leg = ttk.Frame(outer)
+        leg.pack(anchor="w")
+        for key, text in (("untested", "Not yet tested"), ("written", "Written"), ("good", "Works"),
+                          ("partial", "Some errors"), ("bad", "Fails")):
+            c = tk.Canvas(leg, width=12, height=12, bg="#ffffff", highlightthickness=0)
+            c.create_rectangle(1, 1, 11, 11, fill=COLORS[key], outline="")
+            c.pack(side="left", padx=(0, 4))
+            ttk.Label(leg, text=text, style="Hint.TLabel").pack(side="left", padx=(0, 14))
+
+        # result
+        res = ttk.Frame(outer)
+        res.pack(fill="x", pady=(12, 0))
+        self.verdict_lbl = ttk.Label(res, text="", style="Verdict.TLabel", wraplength=560)
+        self.verdict_lbl.pack(side="left", anchor="w")
+        self.report_btn = ttk.Button(res, text="Open report", command=self.open_report)
+
+        ttk.Label(outer, text=f"Version {__version__}", style="Hint.TLabel").pack(side="bottom", anchor="e")
+        self._update_mode()
+
+    # ------------------------------------------------------------ drives
+    def selected_drive(self) -> winio.DriveInfo | None:
+        i = self.drive_box.current()
+        return self.drives[i] if 0 <= i < len(self.drives) else None
+
+    def refresh_drives(self, select: str | None = None):
+        prev = select or (self.selected_drive().letter if self.selected_drive() else None)
+        self.drives = winio.list_removable_drives()
+        self.drive_mask = ctypes.windll.kernel32.GetLogicalDrives()
+        self.drive_box["values"] = [d.describe() for d in self.drives]
+        if not self.drives:
+            self.drive_choice.set("")
+            self.drive_box.set("No removable cards or USB drives found. Insert one and press Refresh.")
+        else:
+            idx = next((i for i, d in enumerate(self.drives) if prev and d.letter == prev.upper()), 0)
+            self.drive_box.current(idx)
+        self._update_drive_info()
+
+    def _watch_drives(self):
+        if not self.busy():
+            mask = ctypes.windll.kernel32.GetLogicalDrives()
+            if mask != self.drive_mask:
+                self.refresh_drives()
+        self.after(3000, self._watch_drives)
+
+    def _update_drive_info(self):
+        d = self.selected_drive()
+        if not d:
+            self.drive_info.config(text="")
+            self._update_mode()
+            return
+        files = len(d.entries)
+        txt = f"{winio.fmt_gb(d.free)} free of {winio.fmt_gb(d.total)}"
+        if d.disk_size:
+            txt += f"  ·  device reports {d.disk_size:,} bytes"
+        if files:
+            txt += f"  ·  {files} file(s)/folder(s) on the card"
+        self.drive_info.config(text=txt)
+        self._update_mode()
+
+    def _update_mode(self):
+        d = self.selected_drive()
+        full = self.mode.get() == "full"
+        self.wipe_cb.configure(state="normal" if full and not self.busy() else "disabled")
+        if d:
+            space = d.total if (self.wipe.get() or not d.entries) else d.free
+            fast, slow = space / 30e6 + space / 60e6, space / 8e6 + space / 18e6
+            msg = (f"Writes test data to all {'of the card' if space == d.total else 'free space'} "
+                   f"({winio.fmt_gb(space)}) and reads it all back. Expect roughly {fmt_time(fast)} to "
+                   f"{fmt_time(slow)}, depending on the card’s speed. No administrator permission needed.")
+            if d.entries and not self.wipe.get():
+                msg += f" Only free space is tested; files already on the card are kept."
+        else:
+            msg = "Writes test data to all free space and reads it all back. Slow, but checks everything."
+        self.full_hint.config(text=msg)
+
+    # ------------------------------------------------------------ backups from interrupted quick tests
+    def _check_backups(self):
+        for meta in engine.pending_backups():
+            ans = messagebox.askyesnocancel(
+                APP_NAME,
+                f"A quick test of drive {meta['letter']}: started {meta.get('created', '')} was interrupted "
+                "before the card’s original data was put back.\n\n"
+                "Yes: put the original data back now (insert the same card first).\n"
+                "No: discard the saved data (only if you have since reformatted the card).\n"
+                "Cancel: ask again next time.", icon="warning")
+            if ans is None:
+                continue
+            if ans is False:
+                engine.discard_backup(meta)
+                continue
+            if not winio.is_admin():
+                if messagebox.askyesno(APP_NAME, "Restoring needs administrator permission. Restart the app "
+                                                 "as administrator now?"):
+                    if winio.relaunch_as_admin():
+                        self.destroy()
+                        return
+                continue
+            try:
+                ok, msg = engine.restore_backup(meta)
+            except Exception as e:  # noqa: BLE001
+                ok, msg = False, str(e)
+            (messagebox.showinfo if ok else messagebox.showerror)(APP_NAME, msg)
+        self.refresh_drives()
+
+    # ------------------------------------------------------------ running
+    def busy(self) -> bool:
+        return self.worker is not None and self.worker.is_alive()
+
+    def _claimed(self) -> float | None:
+        s = self.capacity.get().strip().lower().replace("gb", "").replace(",", ".").strip()
+        if not s:
+            return None
+        try:
+            v = float(s)
+            return v if 0 < v < 100000 else None
+        except ValueError:
+            return None
+
+    def start(self):
+        if self.busy():
+            return
+        d = self.selected_drive()
+        if not d:
+            messagebox.showwarning(APP_NAME, "Insert a card or USB drive, then press Refresh and pick it from the list.")
+            return
+        if self.capacity.get().strip() and self._claimed() is None:
+            messagebox.showwarning(APP_NAME, "The capacity should be a number of GB, for example 32.")
+            return
+        mode = self.mode.get()
+
+        if mode == "quick" and not winio.is_admin():
+            if messagebox.askokcancel(APP_NAME, "The quick test needs administrator permission.\n\n"
+                                      "The app will restart and Windows will ask for permission. "
+                                      "The test then starts automatically."):
+                args = ["--drive", d.letter, "--quick", "--autostart"]
+                if self.brand.get().strip():
+                    args += ["--brand", self.brand.get().strip()]
+                if self.capacity.get().strip():
+                    args += ["--capacity", self.capacity.get().strip()]
+                if winio.relaunch_as_admin(args):
+                    self.destroy()
+                else:
+                    messagebox.showerror(APP_NAME, "Administrator permission was not given, so the quick test "
+                                                   "cannot run. You can use the full test instead.")
+            return
+
+        # confirmation
+        lines = [f"Test drive {d.letter}:  {d.label or '(no label)'}  ·  {winio.fmt_gb(d.total)}  ·  {d.device_name}", ""]
+        if mode == "quick":
+            lines += ["The quick test locks the card for a few minutes. Close any windows or programs using it.",
+                      "Files on the card are kept: the original data at each test spot is saved first and put back afterwards.",
+                      "Do not remove the card until the test has finished."]
+        else:
+            if self.wipe.get() and d.entries:
+                lines += [f"ALL {len(d.entries)} FILE(S) AND FOLDER(S) ON {d.letter}: WILL BE PERMANENTLY DELETED.", ""]
+            lines += ["The card’s free space will be filled with test data, which is removed again at the end.",
+                      "Do not remove the card until the test has finished. The computer will be kept awake."]
+        lines += ["", "Start the test?"]
+        if not messagebox.askyesno(APP_NAME, "\n".join(lines), icon="warning" if self.wipe.get() else "question"):
+            return
+        if mode == "full" and self.wipe.get() and d.entries:
+            if not messagebox.askyesno(APP_NAME, f"Last check: permanently delete everything on {d.letter}: "
+                                                 f"({', '.join(d.entries[:5])}{'…' if len(d.entries) > 5 else ''})?",
+                                       icon="warning"):
+                return
+
+        self.cancel.clear()
+        self.cells = []
+        self._draw_map()
+        self.verdict_lbl.config(text="")
+        self.report_btn.pack_forget()
+        self._set_inputs(False)
+        keep_awake(True)
+        self.run_brand, self.run_claimed = self.brand.get().strip(), self._claimed()
+
+        def emit(kind, **data):
+            self.events.put((kind, data))
+
+        if mode == "quick":
+            test = engine.QuickTest(d, emit, self.cancel)
+        else:
+            test = engine.FullTest(d, emit, self.cancel, wipe_first=self.wipe.get())
+
+        def work():
+            result = test.run()
+            emit("phase", name="Creating the report", total=0)
+            try:
+                path, analysis = report.save_report(result.to_dict(), self.run_brand, self.run_claimed)
+                emit("finished", result=result, path=path, analysis=analysis)
+            except Exception as e:  # noqa: BLE001
+                emit("finished", result=result, path=None, analysis=None, error=str(e))
+
+        self.phase_lbl.config(text="Starting…")
+        self.worker = threading.Thread(target=work, daemon=True)
+        self.worker.start()
+
+    def request_cancel(self):
+        if not self.busy():
+            return
+        if messagebox.askyesno(APP_NAME, "Stop the test? A report of the part already checked will still be created."):
+            self.cancel.set()
+            self.cancel_btn.config(state="disabled")
+            self.phase_lbl.config(text="Stopping safely… (putting things back, please wait)")
+
+    def _set_inputs(self, enabled: bool):
+        st = "normal" if enabled else "disabled"
+        for w in (self.refresh_btn, self.brand_entry, self.cap_entry, self.quick_rb, self.full_rb, self.start_btn):
+            w.config(state=st)
+        self.drive_box.config(state="readonly" if enabled else "disabled")
+        self.cancel_btn.config(state="disabled" if enabled else "normal")
+        self._update_mode()
+
+    # ------------------------------------------------------------ events
+    def _pump(self):
+        try:
+            while True:
+                kind, data = self.events.get_nowait()
+                getattr(self, f"_on_{kind}", lambda **k: None)(**data)
+        except queue.Empty:
+            pass
+        self.after(150, self._pump)
+
+    def _on_phase(self, name, total):
+        self.phase_name, self.phase_total = name, total
+        self.phase_lbl.config(text=name + "…")
+        self.bar.config(mode="indeterminate" if not total else "determinate")
+        if not total:
+            self.bar.start(12)
+        else:
+            self.bar.stop()
+            self.bar["value"] = 0
+        self.detail_lbl.config(text="")
+        self.phase_t0 = time.time()
+
+    def _on_progress(self, done, total, speed):
+        self.bar["value"] = done / total * 1000 if total else 0
+        left = (total - done) / speed if speed else 0
+        self.detail_lbl.config(text=f"{winio.fmt_gb(done)} of {winio.fmt_gb(total)}  ·  {speed / 1e6:.1f} MB/s  ·  "
+                                    f"about {fmt_time(left)} left in this step")
+
+    def _on_cells(self, cells):
+        self.cells = list(cells)
+        self._draw_map()
+
+    def _on_cell(self, index, status):
+        if index < len(self.cells):
+            self.cells[index] = status
+            self._draw_cell(index)
+
+    def _on_log(self, text):
+        self.detail_lbl.config(text=text)
+
+    def _on_finished(self, result, path, analysis, error=None):
+        self.worker = None
+        keep_awake(False)
+        self.bar.stop()
+        self.bar.config(mode="determinate")
+        self.bar["value"] = 1000 if result.completed else self.bar["value"]
+        self._set_inputs(True)
+        self.refresh_drives()
+        self.last_report = path
+        if analysis:
+            kind = analysis["kind"]
+            text = {"pass": "Passed: no problems found.",
+                    "fake": f"Not genuine: only about {winio.fmt_gb(analysis.get('usable'), 1)} of the card actually works.",
+                    "faulty": "Faulty: parts of the card do not store data reliably.",
+                    "incomplete": "Test incomplete: see the report for what was checked.",
+                    "error": f"The test could not run: {result.fatal_error}"}[kind]
+            self.verdict_lbl.config(text=text, foreground=VERDICT_COLORS[kind])
+        self.phase_lbl.config(text="Finished." if result.completed else "Stopped.")
+        self.detail_lbl.config(text=f"Report saved to {path}" if path else f"The report could not be created: {error}")
+        if path:
+            self.report_btn.pack(side="right")
+            self.open_report()
+        if self.closing:
+            self.destroy()
+
+    # ------------------------------------------------------------ map
+    def _geometry(self):
+        n = len(self.cells)
+        w = max(self.canvas.winfo_width(), 200)
+        cols = 64 if n > 128 else 32
+        rows = max((n + cols - 1) // cols, 1)
+        gap = 2
+        cw = (w - gap * (cols - 1)) / cols
+        ch = min(max((self.map_h - gap * (rows - 1)) / rows, 6), self.map_h / 3)
+        return cols, cw, ch, gap
+
+    def _draw_map(self):
+        self.canvas.delete("all")
+        if not self.cells:
+            self.canvas.create_text(4, self.map_h // 2, anchor="w", fill="#8a94a3", font=("Segoe UI", 9),
+                                    text="A map of the card appears here during the test.")
+            return
+        for i in range(len(self.cells)):
+            self._draw_cell(i)
+
+    def _draw_cell(self, i):
+        cols, cw, ch, gap = self._geometry()
+        r, c = divmod(i, cols)
+        x, y = c * (cw + gap), r * (ch + gap)
+        self.canvas.delete(f"c{i}")
+        self.canvas.create_rectangle(x, y, x + cw, y + ch, fill=COLORS.get(self.cells[i], "#ccc"),
+                                     outline="", tags=f"c{i}")
+
+    # ------------------------------------------------------------ misc
+    def open_report(self):
+        if self.last_report and os.path.exists(self.last_report):
+            os.startfile(self.last_report)
+
+    def open_folder(self):
+        os.startfile(report.reports_folder())
+
+    def _on_close(self):
+        if not self.busy():
+            self.destroy()
+            return
+        if messagebox.askyesno(APP_NAME, "A test is running. Stop it and close the app?\n\n"
+                                         "The app will close once the test has stopped safely."):
+            self.closing = True
+            self.cancel.set()
+            self.phase_lbl.config(text="Stopping safely… the app will close when done.")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="FlashMemoryTester")
+    p.add_argument("--drive")
+    p.add_argument("--quick", action="store_true")
+    p.add_argument("--full", action="store_true")
+    p.add_argument("--brand")
+    p.add_argument("--capacity")
+    p.add_argument("--autostart", action="store_true")
+    args = p.parse_args(argv)
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("FlashMemoryTester")
+    except Exception:
+        pass
+    App(args).mainloop()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
