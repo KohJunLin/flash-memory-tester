@@ -602,11 +602,12 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     tbl = lambda rows: "".join(f"<tr><th>{k}</th><td>{v}</td></tr>" for k, v in rows)
 
     if quick:
-        method = ("The quick test follows the approach of tools such as ValiDrive. With administrator rights the card was "
-                  "locked for exclusive use, the original data at each spot was saved to the computer, test data stamped with a unique "
+        method = ("The quick test follows the approach of tools such as ValiDrive. The card was locked for "
+                  "exclusive use (no administrator rights needed), one spot was written back unchanged to check writes are "
+                  "allowed, the original data at each spot was saved to the computer, test data stamped with a unique "
                   "run identifier and its position was written to every spot, then all spots were read back directly (no cache) and "
                   "compared byte for byte, and against the saved original data to spot writes the card ignored. Finally "
-                  "the original data was restored. Because it samples the card, a quick test can miss "
+                  "the original data was restored, highest spots first, and each spot read back to confirm it. Because it samples the card, a quick test can miss "
                   "small faulty areas between spots; the full test checks everything.")
     else:
         method = ("The full test follows the approach of established tools such as H2testw and F3. It first writes a small test file "

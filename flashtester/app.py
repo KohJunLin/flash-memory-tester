@@ -18,9 +18,9 @@ VERDICT_COLORS = {"pass": "#2f855a", "partial_pass": "#b7791f", "fake": "#c0392b
                   "not_saving": "#c0392b",
                   "incomplete": "#b7791f", "error": "#b7791f"}
 ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
-# The quick test runs the whole app as administrator and trusts files that any program running as the
-# user can change. It stays off until it is rebuilt as a small, separate administrator helper.
-QUICK_TEST_ENABLED = False
+# The quick test runs as the signed-in user (no administrator rights): Windows lets the user lock a
+# removable card and read/write it directly through its drive letter.
+QUICK_TEST_ENABLED = True
 
 
 def keep_awake(on: bool):
@@ -156,8 +156,8 @@ class App(tk.Tk):
                                         variable=self.mode, command=self._update_mode,
                                         state="normal" if QUICK_TEST_ENABLED else "disabled")
         self.quick_rb.pack(anchor="w")
-        ttk.Label(outer, text="Checks 256 spots spread over the whole card and puts the original data back. "
-                              "Spots fake capacity reliably. Windows will ask for administrator permission."
+        ttk.Label(outer, text="Checks 256 spots spread over the whole card, from start to end, and puts the "
+                              "original data back. Spots fake capacity reliably. Files on the card are kept."
                   if QUICK_TEST_ENABLED else
                   "Turned off while it is being made safer. Use the full test, which checks every byte.",
                   style="Hint.TLabel", wraplength=740).pack(anchor="w", padx=(22, 0))
@@ -289,20 +289,27 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------ backups from interrupted quick tests
     def _check_backups(self):
-        if not QUICK_TEST_ENABLED:
-            # Restoring writes to a card as administrator from files the user can change, so this version
-            # doesn't do it. Just say where an old backup is, without trusting anything inside it.
-            if engine.pending_backups():
-                messagebox.showinfo(APP_NAME, "An earlier quick test was interrupted, and the card data it saved "
-                                    f"is still in:\n{winio.app_data_folder()}\n\nThis version can’t put it back. "
-                                    "If the card works normally, you can delete that folder.")
+        pending = engine.pending_backups()
+        if pending and not QUICK_TEST_ENABLED:
+            messagebox.showinfo(APP_NAME, "An earlier quick test was interrupted, and the card data it saved "
+                                f"is still in:\n{winio.app_data_folder()}\n\nThis version can’t put it back. "
+                                "If the card works normally, you can delete that folder.")
             return
-        for meta in engine.pending_backups():
+        for meta in pending:
+            if not meta.get("_valid"):
+                # Old format (earlier versions) or damaged: never write it to a card.
+                if messagebox.askyesno(APP_NAME, "Saved card data from an interrupted quick test can’t be put back "
+                                       "(it is from an older version of the app, or incomplete).\n\n"
+                                       "Delete it? (Choose No to keep it in "
+                                       f"{winio.app_data_folder()}.)", icon="warning"):
+                    engine.discard_backup(meta)
+                continue
+            when = str(meta.get("created", "")).replace("T", " ")
             ans = messagebox.askyesnocancel(
                 APP_NAME,
-                f"A quick test of drive {meta['letter']}: started {meta.get('created', '')} was interrupted "
-                "before the card’s original data was put back.\n\n"
-                "Yes: put the original data back now (insert the same card first).\n"
+                f"A quick test of drive {meta['letter']}: ({winio.fmt_gb(meta['length'])}) started {when} was "
+                "interrupted before the card’s original data was put back.\n\n"
+                "Yes: put the original data back now (insert the same card first; the app checks it is the same one).\n"
                 "No: discard the saved data (only if you have since reformatted the card).\n"
                 "Cancel: ask again next time.", icon="warning")
             if ans is None:
@@ -310,19 +317,13 @@ class App(tk.Tk):
             if ans is False:
                 engine.discard_backup(meta)
                 continue
-            if not winio.is_admin():
-                if messagebox.askyesno(APP_NAME, "Restoring needs administrator permission. Restart the app "
-                                                 "as administrator now?"):
-                    if winio.relaunch_as_admin():
-                        self.destroy()
-                        return
-                continue
             try:
                 ok, msg = engine.restore_backup(meta)
             except Exception as e:  # noqa: BLE001
                 ok, msg = False, str(e)
             (messagebox.showinfo if ok else messagebox.showerror)(APP_NAME, msg)
-        self.refresh_drives()
+        if pending:
+            self.refresh_drives()
 
     # ------------------------------------------------------------ running
     def busy(self) -> bool:
@@ -363,21 +364,6 @@ class App(tk.Tk):
 
         if mode == "quick" and not QUICK_TEST_ENABLED:
             return
-        if mode == "quick" and not winio.is_admin():
-            if messagebox.askokcancel(APP_NAME, "The quick test needs administrator permission.\n\n"
-                                      "The app will restart and Windows will ask for permission. "
-                                      "The test then starts automatically."):
-                args = ["--drive", d.letter, "--quick", "--autostart"]
-                if self.brand.get().strip():
-                    args += ["--brand", self.brand.get().strip()]
-                if self.capacity.get().strip():
-                    args += ["--capacity", self.capacity.get().strip()]
-                if winio.relaunch_as_admin(args):
-                    self.destroy()
-                else:
-                    messagebox.showerror(APP_NAME, "Administrator permission was not given, so the quick test "
-                                                   "cannot run. You can use the full test instead.")
-            return
 
         # confirmation
         lines = [f"Test drive {d.letter}:  {d.label or '(no label)'}  ·  {winio.fmt_gb(d.total)}  ·  {d.device_name}", ""]
@@ -386,8 +372,10 @@ class App(tk.Tk):
             lines += ["Note: " + caution, ""]
         if mode == "quick":
             lines += ["The quick test locks the card for a few minutes. Close any windows or programs using it.",
-                      "Files on the card are kept: the original data at each test spot is saved first and put back afterwards.",
-                      "Do not remove the card until the test has finished."]
+                      "Files on the card are kept: the original data at each test spot is saved on this PC first and "
+                      "put back afterwards.",
+                      "Do not remove the card until the test has finished. If it is interrupted, the app offers to "
+                      "put the data back the next time it starts."]
         else:
             if self.wipe.get() and d.entries:
                 lines += [f"ALL {len(d.entries)} FILE(S) AND FOLDER(S) ON {d.letter}: WILL BE PERMANENTLY DELETED.", ""]
@@ -514,8 +502,10 @@ class App(tk.Tk):
                                   "Copy off any files you need.",
                     "incomplete": ("Stopped: the card was disconnected during the test." if result.disconnected else
                                    "Test incomplete: see the report for what was checked."),
-                    "error": f"The test could not run: {result.fatal_error}"}[kind]
+                    "error": "The test could not run (the reason is shown in a message box and in the report)."}[kind]
             self.verdict_lbl.config(text=text, foreground=VERDICT_COLORS[kind])
+            if kind == "error" and result.fatal_error:
+                messagebox.showwarning(APP_NAME, f"The test could not run.\n\n{result.fatal_error}")
         self.phase_lbl.config(text="Finished." if result.completed else "Stopped.")
         self.detail_lbl.config(text=f"Report saved to {path}" if path else f"The report could not be created: {error}")
         if path:

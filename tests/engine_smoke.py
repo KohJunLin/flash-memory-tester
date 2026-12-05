@@ -1,5 +1,5 @@
 """Runs both tests against simulated cards, so the engine and verdict logic can be checked
-without real hardware or administrator rights. Usage:
+without real hardware. Usage:
     python -m tests.engine_smoke <empty work folder>
 
 Full test: the "card" is a folder on the local disk, and a wrapper around the file handle
@@ -238,7 +238,8 @@ def run_quick(base, dev, cancel_phase=None):
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder)
     engine.winio.app_data_folder = lambda: folder
-    engine.winio.is_admin = lambda: True
+    engine.winio.is_testable_removable = lambda letter: letter == "Z"
+    engine.winio.app_drive_letters = lambda: {"C"}
     engine.winio.device_present = lambda letter: not dev.gone
     engine._LockedVolume = lambda letter: dev
     engine.QUICK_SAMPLE_SIZE = 64 * 1024
@@ -270,6 +271,7 @@ def quick_suite(base):
     check("fake (discards data) detected", a["kind"] == "fake", a["kind"])
     check("capacity estimate within 40 MB of 3 GiB", abs((a.get("usable") or 0) - 3 * GiB) < 40e6, a.get("usable"))
     check("real area restored", not dev.damaged_sectors(), len(dev.damaged_sectors()))
+    check("fake: no backup left behind", pend == [], len(pend))
     check("fake is not mistaken for read-only", not r.writes_ignored, r.unchanged_sectors)
 
     dev = SimVolume(L, "readonly")
@@ -280,8 +282,9 @@ def quick_suite(base):
 
     dev = SimVolume(L, "denied")                      # Windows refuses raw writes (seen on a real PC)
     r, a, pend = run_quick(base, dev)
-    check("writes refused: test error, no verdict", a["kind"] == "error" and "refused" in (r.fatal_error or ""),
-          f"{a['kind']} err={r.fatal_error}")
+    check("writes refused: stopped at the write check, no verdict",
+          a["kind"] == "error" and "security software" in (r.fatal_error or ""), f"{a['kind']} err={r.fatal_error}")
+    check("writes refused: card untouched", not dev.damaged_sectors() and not dev.store, len(dev.store))
     check("writes refused: not called read-only", not r.writes_ignored)
     check("writes refused: no backup left behind", pend == [], len(pend))
 
@@ -289,10 +292,18 @@ def quick_suite(base):
     dev.deny_after_writes = 256 + 10                  # test writes succeed, restore fails after 10 spots
     r, a, pend = run_quick(base, dev)
     check("restore refused: backup kept for later", len(pend) == 1, len(pend))
+    check("restore refused: note says data is kept", any("saved on this PC" in n for n in r.notes), r.notes)
     if pend:
+        meta = pend[0]
+        check("restore refused: backup is valid", meta["_valid"])
+        ok, msg = engine.restore_backup(meta)                     # still refused: kept again
+        check("restore still refused: backup kept", not ok and len(engine.pending_backups()) == 1, msg)
         dev.deny_after_writes = None
-        ok, msg = engine.restore_backup(pend[0])
+        ok, msg = engine.restore_backup(engine.pending_backups()[0])
         check("restore refused: later restore puts data back", ok and not dev.damaged_sectors(), msg)
+        check("restore refused: backup removed after restore", engine.pending_backups() == [])
+
+    backup_safety_suite(base, L)
 
     dev = SimVolume(L, "wrap", capacity=2 * GiB)
     r, a, pend = run_quick(base, dev)
@@ -330,6 +341,74 @@ def quick_suite(base):
           f"{a['kind']} tested={r.tested_bytes}")
     check("cancel: data restored, no backup left", not dev.damaged_sectors() and pend == [])
 
+    small_card_suite(base)
+
+
+def kept_backup(base, L):
+    """A quick test whose restore was refused, so its backup stays behind. Returns (dev, meta)."""
+    dev = SimVolume(L)
+    dev.deny_after_writes = 1 + 256 + 10
+    run_quick(base, dev)
+    dev.deny_after_writes = None
+    pend = engine.pending_backups()
+    return dev, (pend[0] if pend else None)
+
+
+def backup_safety_suite(base, L):
+    import json
+    dev, meta = kept_backup(base, L)
+    with open(meta["_bin"], "r+b") as f:                   # changed after saving
+        f.seek(100)
+        f.write(b"X")
+    ok, msg = engine.restore_backup(engine.pending_backups()[0])
+    check("tampered backup refused", not ok and "changed" in msg, msg)
+    check("tampered backup: card not written", len(dev.damaged_sectors()) > 0)
+
+    for name, edit in (("position beyond the card", lambda m: m["positions"].__setitem__(-1, L * 2)),
+                       ("overlapping positions", lambda m: m["positions"].__setitem__(1, m["positions"][0] + 4096)),
+                       ("position 0 (boot sector)", lambda m: m["positions"].__setitem__(0, 0))):
+        dev, meta = kept_backup(base, L)
+        raw = json.load(open(meta["_json"], encoding="utf-8"))
+        edit(raw)
+        json.dump(raw, open(meta["_json"], "w", encoding="utf-8"))
+        m = engine.pending_backups()[0]
+        before = dict(dev.store)
+        ok, msg = engine.restore_backup(m)
+        check(f"forged backup ({name}) refused", not m["_valid"] and not ok and dev.store == before, msg)
+
+    dev, meta = kept_backup(base, L)
+    raw = json.load(open(meta["_json"], encoding="utf-8"))
+    raw["letter"] = "C"                                      # the PC's own drive
+    json.dump(raw, open(meta["_json"], "w", encoding="utf-8"))
+    before = dict(dev.store)
+    ok, msg = engine.restore_backup(engine.pending_backups()[0])
+    check("backup pointing at the system drive refused", not ok and dev.store == before, msg)
+
+    dev, meta = kept_backup(base, L)
+    dev.store[0] = b"" * 4096                             # a different card (other boot sector)
+    before = dict(dev.store)
+    ok, msg = engine.restore_backup(engine.pending_backups()[0])
+    check("restore onto a different card refused", not ok and "not the one" in msg and dev.store == before, msg)
+    check("different card: backup kept", len(engine.pending_backups()) == 1)
+
+    folder = engine.winio.app_data_folder()
+    orphan = os.path.join(folder, engine.BACKUP_PREFIX + "0123456789abcdef.bin")
+    open(orphan, "wb").write(b"x" * 100)
+    engine.pending_backups()
+    check("unfinished backup (data file only) cleaned up", not os.path.exists(orphan))
+
+
+def small_card_suite(base):
+    for size in (8 * MiB, 128 * MiB):
+        dev = SimVolume(size)
+        r, a, pend = run_quick(base, dev)
+        pos = r.drive["sample_positions"]
+        check(f"{size // MiB} MiB card: spots don't overlap",
+              all(b - a_ >= engine.QUICK_SAMPLE_SIZE for a_, b in zip(pos, pos[1:])), len(pos))
+        check(f"{size // MiB} MiB healthy card: no bad spots", r.fatal_error is None and r.bad_samples == 0
+              and a["kind"] in ("pass", "partial_pass"), f"{a['kind']} bad={r.bad_samples} err={r.fatal_error}")
+        check(f"{size // MiB} MiB card restored, no backup", not dev.damaged_sectors() and pend == [])
+
 
 # =================================================================== report-only cases
 def report_suite():
@@ -361,7 +440,7 @@ def report_suite():
 if __name__ == "__main__":
     work = sys.argv[1]
     os.makedirs(work, exist_ok=True)
-    originals = {k: getattr(winio, k) for k in ("get_drive_info", "device_present", "is_admin", "app_data_folder")}
+    originals = {k: getattr(winio, k) for k in ("get_drive_info", "device_present", "is_testable_removable", "app_drive_letters", "app_data_folder")}
     try:
         full_suite(work)
         for k, v in originals.items():
