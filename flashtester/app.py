@@ -50,6 +50,7 @@ class App(tk.Tk):
         self.events: queue.Queue = queue.Queue()
         self.cancel = threading.Event()
         self.worker: threading.Thread | None = None
+        self._offering = False               # a restore question is on screen
         self.cells: list[str] = []
         self.phase_total = 0
         self.phase_name = ""
@@ -291,8 +292,15 @@ class App(tk.Tk):
     def _check_backups(self):
         """Offer to put back card data saved by interrupted quick tests, one at a time, newest first.
         Restoring runs in the background so the window stays responsive."""
-        if self.busy():
+        if self.busy() or self._offering:
             return
+        self._offering = True
+        try:
+            self._offer_backups()
+        finally:
+            self._offering = False
+
+    def _offer_backups(self):
         pending = engine.pending_backups()
         if pending and not QUICK_TEST_ENABLED:
             messagebox.showinfo(APP_NAME, "An earlier quick test was interrupted, and the card data it saved "
@@ -380,7 +388,7 @@ class App(tk.Tk):
             return None
 
     def start(self):
-        if self.busy():
+        if self.busy() or self._offering:
             return
         d = self.selected_drive()
         if not d:

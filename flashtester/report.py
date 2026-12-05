@@ -658,8 +658,9 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
 
 # ----------------------------------------------------------------- pdf
 def find_edge() -> str | None:
-    # Only the system-wide install: never a copy found in a user-writable folder or on PATH.
-    for base in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles")):
+    # Only the system-wide install: never a copy found in a user-writable folder or on PATH, and
+    # the Program Files folders come from Windows itself, not from changeable environment variables.
+    for base in (winio.known_folder(0x2A), winio.known_folder(0x26)):   # Program Files (x86), Program Files
         if base:
             p = os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe")
             if os.path.isfile(p):

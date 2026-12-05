@@ -208,6 +208,7 @@ class SimVolume:
         self.disconnect_after_reads = None
         self.deny_after_writes = None
         self.kill_after_writes = None
+        self.flaky = None                    # (after_n_writes, position, "garble" | "ignore")
         self.reads = 0
         self.closed = 0
 
@@ -253,6 +254,10 @@ class SimVolume:
             raise Killed()                   # the app is killed: nothing after this runs
         if self.behaviour == "denied" or (self.deny_after_writes and self.writes > self.deny_after_writes):
             raise WinIOError(5, "Write failed (Windows error 5: Access is denied.)")
+        if self.flaky and self.writes > self.flaky[0] and pos == self.flaky[1]:
+            if self.flaky[2] == "ignore":
+                return                       # accepted, but the old content stays
+            buf = type("B", (), {"view": memoryview(bytearray(os.urandom(n)))})()
         data = bytes(buf.view[:n])
         for k, s in enumerate(range(pos // 4096, (pos + n) // 4096)):
             if not self.beyond(s):
@@ -385,7 +390,7 @@ def quick_suite(base):
 
     W = 9_014_124_544                                  # a test spot straddles the wrap point: sector 0 is hit
     dev = SimVolume(W, "wrap", capacity=2 * GiB)
-    dev.disconnect_after_reads = 1 + 256 + 5
+    dev.disconnect_after_reads = 1 + 512 + 5
     r, a, pend = run_quick(base, dev)
     check("wrap onto the first sector, interrupted: backup kept", len(pend) == 1, len(pend))
     if pend:
@@ -414,7 +419,7 @@ def quick_suite(base):
     check("write-protected: no backup left behind", pend == [], len(pend))
 
     dev = SimVolume(L)
-    dev.disconnect_after_reads = 256 + 100            # during the check phase
+    dev.disconnect_after_reads = 1 + 512 + 100            # during the check phase
     r, a, pend = run_quick(base, dev)
     check("disconnect gives 'incomplete'", a["kind"] == "incomplete" and r.disconnected, a["kind"])
     check("backup kept for later restore", len(pend) == 1, len(pend))
@@ -431,6 +436,7 @@ def quick_suite(base):
     check("cancel: data restored, no backup left", not dev.damaged_sectors() and pend == [])
 
     small_card_suite(base)
+    restore_edge_suite(base, L)
 
 
 def kept_backup(base, L):
@@ -520,6 +526,69 @@ def backup_safety_suite(base, L):
     open(tmp, "w").write("{")
     engine.pending_backups()
     check("unfinished backup (data file only) cleaned up", not os.path.exists(orphan) and not os.path.exists(tmp))
+
+
+def restore_edge_suite(base, L):
+    print("Quick test: restore edge cases")
+    size = engine.QUICK_SAMPLE_SIZE
+
+    # A: power cut left one spot unreadable; every other spot is already back to its original data
+    dev, meta = kept_backup(base, L)
+    p3 = meta["positions"][3]
+    dev.store = {k: v for k, v in dev.store.items() if not p3 // 4096 <= k < (p3 + size) // 4096}
+    dev.store = {k: v for k, v in dev.store.items() if v == dev.original(k)}
+    for s_ in range(p3 // 4096, (p3 + size) // 4096):
+        dev.store[s_] = b"\x55" * 4096                        # torn test data
+    dev.unreadable = [(p3, p3 + size)]
+    ok, msg = engine.restore_backup(engine.pending_backups()[0])
+    dev.unreadable = ()
+    check("unreadable spot is written back, not skipped", ok and not dev.damaged_sectors(), msg)
+    check("unreadable spot: backup removed after restoring", engine.pending_backups() == [])
+
+    # Planted look-alike: right header (magic + run id + a valid position) but the wrong content
+    dev, meta = kept_backup(base, L)
+    pat = engine.Pattern(meta["_run_id"], size)
+    j = meta["positions"][7]
+    fake_blk = pat.block(j, 4096)[:24] + b"\xEE" * (4096 - 24)
+    dev.store[(j + 4096) // 4096] = fake_blk
+    ok, msg = engine.restore_backup(engine.pending_backups()[0])
+    check("look-alike test block is left alone", ok and dev.store[(j + 4096) // 4096] == fake_blk, msg)
+
+    # Half-written block: the first 512 bytes kept the original, the rest is test data
+    dev, meta = kept_backup(base, L)
+    j = meta["positions"][9]
+    blk = engine.Pattern(meta["_run_id"], size).block(j, 0)
+    dev.store[j // 4096] = dev.original(j // 4096)[:512] + blk[512:]
+    ok, msg = engine.restore_backup(engine.pending_backups()[0])
+    check("half-written test block is restored", ok and not dev.damaged_sectors(), msg)
+
+    # C: a fake card killed after saving but before writing anything
+    dev = SimVolume(L, "discard", capacity=3 * GiB)
+    dev.kill_after_writes = 1                                  # the write check passes, then killed
+    r, a, pend = run_quick(base, dev)
+    if pend:
+        ok, msg = engine.restore_backup(pend[0])
+        check("fake killed before writing: saved data cleared, nothing written",
+              ok and not dev.damaged_sectors() and engine.pending_backups() == [], msg)
+    else:
+        check("fake killed before writing: saved data cleared, nothing written", False, "no backup saved")
+
+    # B: a working spot doesn't hold its data after restoring
+    r0, a0, pend = run_quick(base, SimVolume(L))
+    dev = SimVolume(L)
+    dev.flaky = (1 + 256, r0.drive["sample_positions"][20], "garble")
+    r, a, pend = run_quick(base, dev)
+    check("spot garbled after restoring: counted as faulty, no dead-end backup",
+          a["kind"] != "pass" and pend == [] and r.cells[20] == "bad", f"{a['kind']} pend={len(pend)}")
+    dev = SimVolume(L)
+    dev.flaky = (1 + 256, r0.drive["sample_positions"][20], "ignore")
+    r, a, pend = run_quick(base, dev)
+    check("spot still holding test data after restoring: backup kept", len(pend) == 1 and r.backup_kept,
+          len(pend))
+    if pend:
+        dev.flaky = None
+        ok, msg = engine.restore_backup(pend[0])
+        check("spot still holding test data: later restore fixes it", ok and not dev.damaged_sectors(), msg)
 
 
 def small_card_suite(base):

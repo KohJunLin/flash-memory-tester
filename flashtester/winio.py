@@ -334,6 +334,15 @@ def is_admin() -> bool:
         return False
 
 
+def known_folder(csidl: int) -> str | None:
+    """A system folder as Windows reports it (CSIDL), or None."""
+    buf = ctypes.create_unicode_buffer(260)
+    shell32.SHGetFolderPathW.argtypes = [wt.HWND, ctypes.c_int, wt.HANDLE, wt.DWORD, wt.LPWSTR]
+    if shell32.SHGetFolderPathW(None, csidl, None, 0, buf) == 0 and buf.value:
+        return buf.value
+    return None
+
+
 def documents_folder() -> str:
     buf = ctypes.create_unicode_buffer(260)
     shell32.SHGetFolderPathW.argtypes = [wt.HWND, ctypes.c_int, wt.HANDLE, wt.DWORD, wt.LPWSTR]

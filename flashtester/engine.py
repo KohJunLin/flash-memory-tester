@@ -16,6 +16,7 @@ Events are delivered through a callback so the GUI can run the test in a thread.
 """
 from __future__ import annotations
 
+import bisect
 import ctypes
 import hashlib
 import json
@@ -130,6 +131,13 @@ class Pattern:
         buf.view[:n] = self.rnd[r:r + n]
         for s in range(0, n, SECT):
             STAMP.pack_into(buf.view, s, MAGIC, self.run_id, abs_pos + s)
+
+    def block(self, write_pos: int, offset: int) -> bytes:
+        """The exact 4 KB block that fill(buf, write_pos, ...) put at write_pos + offset."""
+        r = (write_pos // SECT * 7919) % 65536
+        b = bytearray(self.rnd[r + offset:r + offset + SECT])
+        STAMP.pack_into(b, 0, MAGIC, self.run_id, write_pos + offset)
+        return bytes(b)
 
     def stamp_of(self, data, offset: int = 0) -> int | None:
         """Position stamped into a sector by this run, or None if it isn't our data."""
@@ -318,12 +326,14 @@ class FullTest(_Base):
             self._verify(files)
         finally:
             self.emit("phase", name="Removing test files", total=0)
-            for _ in range(3):
+            for attempt in range(3):
                 try:
                     _remove_any(self.dir)
                     break
-                except OSError:
-                    if not self.device_alive():
+                except OSError as e:
+                    if not self.device_alive() or attempt == 2:
+                        res.notes.append(f"The test folder {TEST_DIR} could not be removed from the card "
+                                         f"({e}). You can delete it yourself.")
                         break
                     time.sleep(1)
 
@@ -744,31 +754,62 @@ def _put_back(vol, buf, chk, pos: int, original: bytes) -> str:
     return "ok" if same else ("unconfirmed" if accepted else "refused")
 
 
-def _spot_state(now: bytes, original: bytes, pat: Pattern) -> str:
-    """What a spot on the card holds now: "original" (its saved data), "ours" (at least one 4 KB
-    block of this test's data) or "foreign" (something else: new data written since, or noise
-    from a fake card's missing memory)."""
-    ours = foreign = False
-    for s in range(0, len(now), SECT):
-        if now[s:s + SECT] == original[s:s + SECT]:
-            continue
-        if pat.stamp_of(now, s) is not None:
-            ours = True
-        else:
-            foreign = True
-    return "ours" if ours else ("foreign" if foreign else "original")
+class _SpotJudge:
+    """Decides, 4 KB block by 4 KB block, whether a spot on the card holds this test run's data.
 
+    A block counts as the test's only if it is exactly what the test wrote: either the block meant
+    for this very place (also when it only partly landed, 512 bytes at a time, as after a power
+    cut), or a complete block meant for another spot (a wrap-around fake stores it here). Anything
+    else - new files, a different card, noise from a fake's missing memory, or look-alike data
+    planted to imitate a test block - is left as it is."""
 
-def _merge_spot(now: bytes, original: bytes, pat: Pattern) -> tuple[bytes, int]:
-    """The data to write back to a spot: the original for every 4 KB block that holds this test's
-    data, and what is there now for every other block, so anything written since is kept.
-    Returns (data, number of blocks kept as they are)."""
-    out, kept = bytearray(original), 0
-    for s in range(0, len(now), SECT):
-        if now[s:s + SECT] != original[s:s + SECT] and pat.stamp_of(now, s) is None:
-            out[s:s + SECT] = now[s:s + SECT]
-            kept += 1
-    return bytes(out), kept
+    PART = 512
+
+    def __init__(self, pat: Pattern, positions: list[int], size: int):
+        self.pat, self.pos, self.size = pat, sorted(positions), size
+
+    def _is_ours(self, now: bytes, orig: bytes, spot: int, s: int) -> bool:
+        blk = now[s:s + SECT]
+        own = self.pat.block(spot, s)
+        if blk == own:
+            return True
+        st = self.pat.stamp_of(now, s)
+        if st is not None:
+            k = bisect.bisect_right(self.pos, st) - 1
+            if k >= 0 and st < self.pos[k] + self.size and (st - self.pos[k]) % SECT == 0 \
+                    and blk == self.pat.block(self.pos[k], st - self.pos[k]):
+                return True                                      # aliased from another spot
+        # partly landed: every 512-byte piece is either the original or the test's, some the test's
+        hit = False
+        for q in range(0, SECT, self.PART):
+            piece = blk[q:q + self.PART]
+            if piece == own[q:q + self.PART]:
+                hit = hit or piece != orig[s + q:s + q + self.PART]
+            elif piece != orig[s + q:s + q + self.PART]:
+                return False
+        return hit
+
+    def state(self, now: bytes, orig: bytes, spot: int) -> str:
+        """"original", "ours" (at least one block is the test's) or "foreign"."""
+        ours = foreign = False
+        for s in range(0, len(now), SECT):
+            if now[s:s + SECT] == orig[s:s + SECT]:
+                continue
+            if self._is_ours(now, orig, spot, s):
+                ours = True
+            else:
+                foreign = True
+        return "ours" if ours else ("foreign" if foreign else "original")
+
+    def merge(self, now: bytes, orig: bytes, spot: int) -> tuple[bytes, int]:
+        """The data to write back: the original for every block that is the test's, and what is
+        there now for every other block. Returns (data, number of blocks kept as they are)."""
+        out, kept = bytearray(orig), 0
+        for s in range(0, len(now), SECT):
+            if now[s:s + SECT] != orig[s:s + SECT] and not self._is_ours(now, orig, spot, s):
+                out[s:s + SECT] = now[s:s + SECT]
+                kept += 1
+        return bytes(out), kept
 
 
 def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = None) -> tuple[bool, str]:
@@ -785,12 +826,15 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
         return False, f"The card in {letter}: is not the one that was being tested. Insert that card and try again."
     size, pos = meta["sample_size"], meta["positions"]
     skip = set(meta.get("skip", []))
-    pat = Pattern(meta["_run_id"], size)
+    noisy = set(meta.get("noisy", []))
+    judge = _SpotJudge(Pattern(meta["_run_id"], size), pos, size)
     src = vol = buf = chk = None
+    nothing_needed = False
     try:
         # Opened so that no other program can change it until we are done.
         src = Handle(meta["_bin"], write=False, share=winio.FILE_SHARE_READ)
-        buf, chk = AlignedBuffer(size), AlignedBuffer(size)
+        buf = AlignedBuffer(size)
+        chk = AlignedBuffer(size)
         h = hashlib.sha256()
         for i in range(len(pos)):
             src.seek(i * size)
@@ -819,18 +863,19 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
                     return False, "The card was disconnected. Insert it and try again."
                 unknown.append(i)
                 continue
-            state = _spot_state(bytes(chk.view), bytes(buf.view), pat)
+            state = judge.state(bytes(chk.view), bytes(buf.view), p)
             if state == "ours":
                 todo.append(i)
-            elif state == "foreign":
+            elif state == "foreign" and i not in noisy:     # noisy: reads differently every time (fake)
                 foreign += 1
-        if not todo:
+        if not todo and not unknown:
             if foreign:
                 return False, (f"The card in {letter}: doesn't hold this test's data any more, so nothing was "
                                "changed. It may be a different card, or the card was reformatted or used since. "
                                "If so, choose No next time to delete the saved data.")
-            discard_backup(meta)
-            return True, "The card already holds its original data, so nothing needed putting back."
+            nothing_needed = True
+        # Spots that can't be read are given their whole saved content back: what they hold can't be
+        # checked, and they can't hold anything readable that would be lost.
         todo = sorted(todo + unknown)
 
         # 2. put those spots back, highest first: on a wrap-around fake they land on lower ones,
@@ -843,8 +888,8 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
             if i not in unknown:
                 try:
                     vol.read(chk, pos[i], size)
-                    data, kept = _merge_spot(bytes(chk.view), data, pat)
-                    foreign += 1 if kept else 0
+                    data, kept = judge.merge(bytes(chk.view), data, pos[i])
+                    foreign += 1 if kept and i not in noisy else 0
                 except WinIOError:
                     pass
             st = _put_back(vol, buf, chk, pos[i], data)
@@ -866,6 +911,9 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
             vol.close()
         if src:
             src.close()
+    if nothing_needed:
+        discard_backup(meta)                  # after the saved file was closed, so it can be deleted
+        return True, "The card already holds its original data, so nothing needed putting back."
     if refused:
         return False, (f"{refused} spot(s) could not be put back. The saved data is kept, so you can try again. "
                        + SECURITY_ADVICE)
@@ -974,23 +1022,32 @@ class QuickTest(_Base):
             # 1. save the original contents of every spot (kept on this PC until restored)
             self.phase("Saving the card's original data", self.n * self.size)
             t0 = time.time()
-            with open(bin_path, "wb") as f:
-                for i, p in enumerate(pos):
-                    self.check_cancel()
-                    try:
-                        vol.read(buf, p, self.size)
-                    except WinIOError as e:
-                        self.io_error(e)
-                        unreadable.add(i)        # never written to, never restored
-                        buf.view[:] = bytes(self.size)
-                    f.write(buf.view)
-                    self.progress((i + 1) * self.size, self.n * self.size, t0)
-                f.flush()
-                os.fsync(f.fileno())
+            noisy: list[int] = []
+            again = AlignedBuffer(SECT)
+            try:
+                with open(bin_path, "wb") as f:
+                    for i, p in enumerate(pos):
+                        self.check_cancel()
+                        try:
+                            vol.read(buf, p, self.size)
+                            # A fake's missing memory often returns different noise on every read.
+                            vol.read(again, p, SECT)
+                            if bytes(again.view) != bytes(buf.view[:SECT]):
+                                noisy.append(i)
+                        except WinIOError as e:
+                            self.io_error(e)
+                            unreadable.add(i)        # never written to, never restored
+                            buf.view[:] = bytes(self.size)
+                        f.write(buf.view)
+                        self.progress((i + 1) * self.size, self.n * self.size, t0)
+                    f.flush()
+                    os.fsync(f.fileno())
+            finally:
+                again.free()
             meta = {"version": BACKUP_VERSION, "letter": self.drive.letter, "serial": self.drive.serial,
                     "label": self.drive.label, "volume_serial": self.drive.volume_serial,
                     "length": length, "bin_sha256": _sha256_file(bin_path), "positions": pos,
-                    "skip": sorted(unreadable), "sample_size": self.size,
+                    "skip": sorted(unreadable), "noisy": noisy, "sample_size": self.size,
                     "created": datetime.now().isoformat(timespec="seconds")}
             _write_json_atomic(json_path, meta)
             backup = open(bin_path, "rb")
@@ -1087,13 +1144,6 @@ class QuickTest(_Base):
             if not res.cancelled:
                 self._probe_wraparound(pos, unreadable, pat)
         finally:
-            res.unreadable_samples = len(unreadable)
-            if res.cells:
-                res.bad_samples = sum(c in ("bad", "partial") for c in res.cells)
-                first_bad = next((i for i, c in enumerate(res.cells) if c in ("bad", "partial")), None)
-                if first_bad is not None and pos:
-                    res.first_bad_offset = pos[first_bad]
-                    res.last_good_before_bad = pos[first_bad - 1] + self.size if first_bad > 0 else 0
             if backup:
                 backup.close()
             restored = not changed
@@ -1115,6 +1165,13 @@ class QuickTest(_Base):
                 res.notes.insert(0, "Some of the card's original data could not be put back. It is saved on "
                                     "this PC, and the app offers to put it back (also the next time it starts). "
                                     "Don't use the card until then.")
+            res.unreadable_samples = len(unreadable)
+            if res.cells:                          # after restoring, which can find more faulty spots
+                res.bad_samples = sum(c in ("bad", "partial") for c in res.cells)
+                first_bad = next((i for i, c in enumerate(res.cells) if c in ("bad", "partial")), None)
+                if first_bad is not None and pos:
+                    res.first_bad_offset = pos[first_bad]
+                    res.last_good_before_bad = pos[first_bad - 1] + self.size if first_bad > 0 else 0
             for b in (buf, exp):
                 if b:
                     b.free()
@@ -1179,11 +1236,14 @@ class QuickTest(_Base):
                 res.bad_bytes += self.size
 
     def _restore(self, vol, pos, bin_path, buf, chk, unreadable) -> bool:
-        """Put every spot's original data back. Returns True unless a spot could not be written
-        back and doesn't hold its original data, in which case the backup must be kept."""
+        """Put every spot's original data back. Returns False if the saved data must be kept: a
+        spot's write was refused, or a working spot still holds test data after retrying (so a
+        later restore can still fix it). A working spot that holds neither its data nor test data
+        afterwards can't store data: it is counted as faulty, and saving its data wouldn't help."""
         res = self.res
         res.restore_problems = 0
-        refused = 0
+        refused = keep = lost = 0
+        judge = _SpotJudge(Pattern(self.run_id, self.size), pos, self.size)
         self.phase("Restoring the card's original data", len(pos) * self.size)
         t0 = time.time()
         with open(bin_path, "rb") as f:
@@ -1197,11 +1257,30 @@ class QuickTest(_Base):
                 if not vol.alive():
                     raise DeviceDisconnected()
                 refused += 1
-            if st != "ok" and res.cells[i] == "good":      # a working spot must hold its data again
-                res.restore_problems += 1
+            elif st == "unconfirmed" and res.cells[i] == "good":   # a working spot must hold it again
+                for _ in range(2):
+                    st = _put_back(vol, buf, chk, pos[i], data[i])
+                    if st == "ok":
+                        break
+                if st != "ok":
+                    res.restore_problems += 1
+                    try:
+                        vol.read(chk, pos[i], self.size)
+                        state = judge.state(bytes(chk.view), data[i], pos[i])
+                    except WinIOError:
+                        state = "ours"                # can't tell: keep the saved data to be safe
+                    if state == "ours":
+                        keep += 1
+                    else:
+                        lost += 1
+                        self._mark(i, "bad")
+                        res.bad_bytes += self.size
             self.progress((k + 1) * self.size, len(pos) * self.size, t0)
-        if res.restore_problems or refused:
-            res.notes.append(f"{max(res.restore_problems, refused)} spot(s) did not hold their original data "
-                             "after restoring.")
-        # Keep the saved data if any spot that works couldn't be confirmed: it may be needed again.
-        return refused == 0 and res.restore_problems == 0
+        if refused:
+            res.notes.append(f"{refused} spot(s) could not be written back.")
+        if keep:
+            res.notes.append(f"{keep} working spot(s) still held test data after restoring.")
+        if lost:
+            res.notes.append(f"{lost} spot(s) that passed the test could not store their original data again "
+                             "afterwards, so the card is faulty there.")
+        return refused == 0 and keep == 0
