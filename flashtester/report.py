@@ -702,12 +702,12 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
 
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>Drive Test Report</title><style>{CSS}</style></head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>Flash Memory Test Report</title><style>{CSS}</style></head>
 <body>
 <section class="page">
   <header class="top">
     <p class="eyebrow">SD card and USB drive test</p>
-    <h1>Drive Test Report</h1>
+    <h1>Flash Memory Test Report</h1>
     <div class="meta">Drive: <b>{card}</b>{esc(claim_txt)} &nbsp;·&nbsp; Tested <b>{date_s}</b> &nbsp;·&nbsp; {'Quick test (sampled)' if quick else 'Full write and read-back test'}</div>
   </header>
   <div class="verdict {vclass}"><div class="label">Verdict: {esc(verdict_label)}</div>
