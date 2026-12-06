@@ -235,6 +235,8 @@ This happens when Microsoft Edge couldn't make the PDF, for example because it i
 software held it up. The report is the same. To get a PDF, follow the yellow note at the top of the
 page: press **Ctrl+P**, choose **Save as PDF** or **Microsoft Print to PDF** as the printer, set the
 paper size to **A4** and save. The note itself isn't printed.
+If it keeps happening, the file `edge-print.log` in `%LOCALAPPDATA%\FlashMemoryTester` (paste that into
+File Explorer's address bar) records why Edge didn't make the PDF.
 
 ### Good to know
 
@@ -253,7 +255,7 @@ paper size to **A4** and save. The note itself isn't printed.
 | | Needed |
 |---|---|
 | Operating system | Windows 10 or 11, 64-bit. Python is not needed; it is built into the `.exe`. |
-| PDF reports | Microsoft Edge from Program Files (run headless with its sandbox on, a temporary profile, and a 90 s limit after which Edge and its helper processes are ended). Printing is tried twice, 3 s apart. If both fail, the report is saved as HTML with an on-screen note on how to print it to PDF (hidden when printing). The report page carries a Content-Security-Policy that blocks scripts and loading anything. |
+| PDF reports | Microsoft Edge from Program Files (run headless with its sandbox on, a temporary profile, and a 90 s limit after which Edge and its helper processes are ended). Printing is tried up to three times (after 3 s, then 10 s). Each try's outcome and Edge's own messages go to `%LOCALAPPDATA%\FlashMemoryTester\edge-print.log` (kept small). If all fail, the report is saved as HTML with an on-screen note on how to print it to PDF (hidden when printing). The report page carries a Content-Security-Policy that blocks scripts and loading anything. |
 | Permissions | None. Both tests run as the signed-in user, and the app refuses to run as administrator. |
 | Security software | The quick test opens the volume directly (`\\.\X:`) and writes to it. Behaviour-based protection (ransomware protection, some antivirus) may block that. Prefer the full test; if the quick test is needed, allow the exe only from an administrator-only folder, and only while testing. Note that the one-file exe unpacks its Python runtime to `%TEMP%` on every run, so an exclusion by path protects the launcher but not those files; a signed or installed (one-folder) build would be better for anyone who trusts it permanently. |
 | Card connection | A device Windows reports as **removable** (`DRIVE_REMOVABLE`) with a drive letter. |

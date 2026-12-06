@@ -743,10 +743,10 @@ def find_edge() -> str | None:
 
 
 def html_to_pdf(html_path: str, pdf_path: str) -> bool:
-    """Print with Edge; if that fails (e.g. security software held Edge up), wait a moment and try once more."""
-    for attempt in range(2):
-        if attempt:
-            time.sleep(3)
+    """Print with Edge. Edge sometimes quits without printing (e.g. while security software or Windows is busy
+    with the card just tested), so wait and try again, up to three times in all."""
+    for wait in (0, 3, 10):
+        time.sleep(wait)
         if _edge_print(html_path, pdf_path):
             return True
     return False
@@ -765,29 +765,52 @@ def _edge_print(html_path: str, pdf_path: str) -> bool:
         return False                      # an old file that can't be replaced must not pass for a new one
     profile = tempfile.mkdtemp(prefix="fmt-edge-")
     proc = None
+    t0 = time.time()
+    outcome = "not started"
+    log = _edge_log_open()
     try:
         proc = subprocess.Popen([edge, "--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
-                                 f"--user-data-dir={profile}", "--no-pdf-header-footer",
+                                 f"--user-data-dir={profile}", "--no-pdf-header-footer", "--enable-logging=stderr",
                                  f"--print-to-pdf={pdf_path}", uri],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                cwd=profile, creationflags=0x08000000)
-        proc.wait(timeout=90)
-    except OSError:
-        pass
+                                stdin=subprocess.DEVNULL, stdout=log or subprocess.DEVNULL,
+                                stderr=log or subprocess.DEVNULL, cwd=profile, creationflags=0x08000000)
+        outcome = f"exit code {proc.wait(timeout=90)}"
+    except OSError as e:
+        outcome = f"could not start Edge ({winio.describe(e)})"
     except subprocess.TimeoutExpired:
+        outcome = "timed out"
         _kill_tree(proc.pid)
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             pass
-        return False
     finally:
         for _ in range(10):               # Edge's helper processes may hold the profile for a moment
             shutil.rmtree(profile, ignore_errors=True)
             if not os.path.exists(profile):
                 break
             time.sleep(0.5)
-    return os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 1000
+        ok = outcome != "timed out" and os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 1000
+        if log:
+            log.write(f"--- {datetime.now():%Y-%m-%d %H:%M:%S}: {outcome} after {time.time() - t0:.1f} s, "
+                      f"{'PDF made' if ok else 'no PDF'}\n".encode())
+            log.close()
+    return ok
+
+
+EDGE_LOG = "edge-print.log"
+
+
+def _edge_log_open():
+    """Edge's own messages go to a small log next to the app's data, so a failed PDF can be explained.
+    Only the most recent runs are kept."""
+    try:
+        path = os.path.join(winio.app_data_folder(), EDGE_LOG)
+        if os.path.exists(path) and os.path.getsize(path) > 256 * 1024:
+            os.replace(path, path + ".old")
+        return open(path, "ab")
+    except OSError:
+        return None
 
 
 def _kill_tree(pid: int) -> None:
