@@ -7,6 +7,20 @@ Cheap cards bought online are often fake. A fake card claims to hold, say, 128 G
 much less. It seems to work until that real limit is reached. After that, new photos and files look
 saved but are lost. This app finds out before you lose anything.
 
+**Highlights**
+
+- **Two tests:** a quick test that spots most fakes in minutes, and a full test that checks every
+  byte of free space and measures the card's real capacity.
+- **Keeps your files:** the quick test saves the parts of the card it tests and puts them back
+  afterwards. The full test uses only free space and leaves your files alone, unless you choose to
+  delete them first.
+- **Tells fake from faulty:** a fake card, a worn or failing card, and a card that silently ignores
+  writes each get their own verdict.
+- **Plain-English PDF report** with the verdict, the card's real usable size and what to do next.
+- **Nothing to install:** a single program, with no administrator rights needed.
+- **Handles problems safely:** a card that's pulled out, a full PC drive, or security software that
+  blocks the test gives a clear message, not a wrong verdict.
+
 Version 1.1.3.
 
 ---
