@@ -1,7 +1,7 @@
 # Flash Memory Tester
 
 Flash Memory Tester checks whether an SD card, microSD card or USB drive is **fake** or **faulty**.
-It runs on Windows 10 and 11 and saves a two-page PDF report in plain English.
+It runs on Windows 11 and saves a two-page PDF report in plain English.
 
 Cheap memory cards and USB drives bought online are often fake. A fake one claims to hold, say,
 128 GB, but really holds much less. It seems to work until that real limit is reached. After that,
@@ -36,8 +36,7 @@ Version 1.1.4.
 
 ### What you need
 
-- A Windows 10 or 11 PC (64-bit; almost every PC from the last ten years is. To check, open
-  **Settings → System → About** and look at *System type*). You do not need to install anything else.
+- A Windows 11 PC. You do not need to install anything else.
 - A USB port (and a card reader for SD and microSD cards) where your card or USB drive shows up in File
   Explorer with a drive letter, such as `E:` (shown in File Explorer next to its name).
 - It must open in File Explorer. A brand-new card or USB drive does.
@@ -282,14 +281,14 @@ File Explorer's address bar) records why Edge didn't make the PDF.
 
 | | Needed |
 |---|---|
-| Operating system | Windows 10 or 11, 64-bit. Python is not needed; it is built into the `.exe`. |
+| Operating system | Windows 11, 64-bit. Python is not needed; it is built into the `.exe`. |
 | PDF reports | Microsoft Edge from Program Files (run headless with its sandbox on, a temporary profile, and a 90 s limit after which Edge and its helper processes are ended). On some PCs `msedge.exe` hands the job to another Edge process and exits at once, so after it exits the app waits up to 20 s for a complete PDF (checked by its start and end markers) before deciding the try failed. Printing is tried up to three times (after 3 s, then 10 s). Each try's outcome and Edge's own messages go to `%LOCALAPPDATA%\FlashMemoryTester\edge-print.log` (kept small). If all fail, the report is saved as HTML with an on-screen note on how to print it to PDF (hidden when printing). The report page carries a Content-Security-Policy that blocks scripts and loading anything. |
 | Permissions | None. Both tests run as the signed-in user, and the app refuses to run as administrator. |
 | Security software | The quick test opens the volume directly (`\\.\X:`) and writes to it. Behaviour-based protection (ransomware protection, some antivirus) may block that. Prefer the full test; if the quick test is needed, allow the exe only from an administrator-only folder, and only while testing. Note that the one-file exe unpacks its Python runtime to `%TEMP%` on every run, so an exclusion by path protects the launcher but not those files; a signed or installed (one-folder) build would be better for anyone who trusts it permanently. |
 | Drive connection | A device Windows reports as **removable** (`DRIVE_REMOVABLE`) with a drive letter. |
 | Drive format | A readable file system (FAT32, exFAT or NTFS). Unformatted (RAW) or write-protected drives can't be tested. |
 | Space on the PC | About 50 MB for the app and its temporary files, plus up to 256 MB of the drive's data while a quick test runs. |
-| Memory and CPU | Any PC that runs Windows 10 or 11. The app uses under 100 MB of RAM. |
+| Memory and CPU | Any PC that runs Windows 11. The app uses under 100 MB of RAM. |
 
 Notes:
 - External hard drives and SSDs are out of scope: Windows reports them as *fixed* disks, so the app
