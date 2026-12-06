@@ -21,6 +21,13 @@ new photos and files look saved but are lost. This app finds out before you lose
 - **Handles problems safely:** a drive that's pulled out, a full PC drive, or security software that
   blocks the test gives a clear message, not a wrong verdict.
 
+<p align="center">
+  <a href="https://github.com/KohJunLin/flash-memory-tester/releases/latest/download/FlashMemoryTester.exe"><img alt="Download for Windows" height="48" src="https://img.shields.io/badge/Download_for_Windows-2f855a?style=for-the-badge"></a>
+</p>
+<p align="center">
+  Free for Windows · nothing to install · first time, see <a href="#2-open-it">Open it</a> if Windows shows a warning
+</p>
+
 Version 1.1.4.
 
 ---
