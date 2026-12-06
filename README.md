@@ -20,7 +20,8 @@ Version 1.1.2.
 - A card reader or USB port where your card shows up in File Explorer with a drive letter, such as `E:`
   (shown in File Explorer next to the card's name).
 - The card must open in File Explorer. A brand-new card does.
-- About 300 MB of free space on the PC (the quick test briefly keeps a copy of part of the card).
+- About 340 MB of free space on the PC's main drive, usually C: (the quick test briefly keeps a copy of part of the card).
+  The full test needs no space on the PC.
 - Microsoft Edge, which comes with Windows. The app uses it to make the PDF. If Edge is missing or
   can't make it, you get the report as a web page instead, which you can still save as a PDF.
 
@@ -80,7 +81,7 @@ mouse button and choose **Eject**, then remove it.
 
 | | Quick test | Full test |
 |---|---|---|
-| Time | Usually 1–5 minutes (under a minute on a fast card) | Long: about 10 minutes for a fast 16 GB card, up to 2 hours for a slow 32 GB card, many hours for 256 GB |
+| Time | Usually 1–5 minutes (under a minute on a fast card, 10–15 minutes on a very slow one) | Long: about 10 minutes for a fast 16 GB card, up to 2 hours for a slow 32 GB card, many hours for 256 GB |
 | What it checks | 256 spots spread over the card | Every part of the free space |
 | Finds fake cards | Yes, reliably | Yes |
 | Finds small faulty areas | Can miss them | Yes |
@@ -152,6 +153,12 @@ the card out, put it back and press **Refresh**.
 **"This app is running from E: … so it can't test that drive."**
 You opened the app from the card itself. Copy FlashMemoryTester.exe to your Desktop and run it from
 there. The app also refuses a drive that holds its temporary files or reports.
+
+**"The quick test needs about 336 MB free on this PC's drive C:…"**
+The quick test keeps a copy of the parts of the card it tests on the PC until it has put them back,
+and the PC's drive is too full for that. Nothing on the card was changed. Free up some space (empty
+the Recycle Bin, or delete large downloads you no longer need) and run it again, or use the full
+test, which needs no space on the PC. The amount is the same whatever the card's size.
 
 **My security software warns about the app, or blocks the quick test.**
 The quick test writes straight to the card's memory instead of saving normal files. Ransomware
@@ -340,6 +347,9 @@ removed. Errors from deleting files on the card don't include the file's name.
 
 - It needs no administrator rights: Windows lets the signed-in user lock a removable volume and read
   and write it directly through its drive letter.
+- Before opening the card it checks the PC's drive has room for the saved data (about 340 MB). If the
+  drive fills up anyway while the data is being saved, the test stops before anything is written to
+  the card and the partly saved copy is deleted.
 - Before changing anything it writes one sector back with its own content. If Windows or security
   software refuses, the test stops with nothing changed.
 - The original data at every spot is saved to `%LOCALAPPDATA%\FlashMemoryTester` before any test data

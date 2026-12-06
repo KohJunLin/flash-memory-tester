@@ -625,6 +625,10 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
             steps = ["<b>Ask whoever manages this computer</b> (for example your workplace or school IT team) "
                      "whether writing to memory cards and USB drives can be allowed.",
                      "<b>Or test the card on another computer</b>, such as a home PC."]
+        elif r.get("error_kind") == "pc_full":
+            steps = ["<b>Free up some space on this PC</b> (for example empty the Recycle Bin, or delete large "
+                     "downloads you no longer need), then run the quick test again.",
+                     "<b>Or use the full test</b>, which doesn't need any space on the PC."]
         elif r.get("error_kind") == "in_use":
             steps = ["<b>Close everything using the card</b>: File Explorer windows, photo programs and open "
                      "documents. Then start the test again."]

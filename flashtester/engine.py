@@ -640,6 +640,27 @@ class WritesBlockedMidway(QuickTestBlocked):
                                     "directly.")
 
 
+# Room the quick test needs on the PC: the saved card data, its details and the report.
+QUICK_PC_SPACE = QUICK_SAMPLES * QUICK_SAMPLE_SIZE + 64 * 2**20
+DISK_FULL_ERRORS = (39, 112)                   # ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
+
+
+class PCDiskFull(RuntimeError):
+    error_kind = "pc_full"
+
+    def __init__(self, folder: str, free: int | None = None):
+        drive = os.path.splitdrive(folder)[0] or folder
+        have = f" It has {free / 1e6:,.0f} MB free." if free is not None else ""
+        super().__init__(f"The quick test needs about {QUICK_PC_SPACE / 1e6:,.0f} MB free on this PC's drive "
+                         f"{drive} to keep a copy of the card's data while it runs.{have} Nothing on the card was "
+                         "changed. Free up some space on that drive, or use the full test, which needs no space "
+                         "on the PC.")
+
+
+def _disk_full(e: BaseException) -> bool:
+    return isinstance(e, OSError) and (getattr(e, "winerror", None) in DISK_FULL_ERRORS or e.errno == 28)
+
+
 class CardInUse(RuntimeError):
     error_kind = "in_use"
 
@@ -1044,6 +1065,10 @@ class QuickTest(_Base):
                 or self.drive.letter in winio.app_drive_letters():
             raise RuntimeError(f"Drive {self.drive.letter}: is no longer the card you confirmed, so nothing was "
                                "changed. Check the card and start the test again.")
+        folder = winio.app_data_folder()
+        free = shutil.disk_usage(folder).free
+        if free < QUICK_PC_SPACE:
+            raise PCDiskFull(folder, free)
         try:
             vol = self.vol = _LockedVolume(self.drive.letter)
         except WinIOError as e:
@@ -1105,24 +1130,29 @@ class QuickTest(_Base):
             again = AlignedBuffer(SECT)
             saved = hashlib.sha256()                 # of the data as it came off the card
             try:
-                with open(bin_path, "wb") as f:
-                    for i, p in enumerate(pos):
-                        self.check_cancel()
-                        try:
-                            vol.read(buf, p, self.size)
-                            # A fake's missing memory often returns different noise on every read.
-                            vol.read(again, p, SECT)
-                            if bytes(again.view) != bytes(buf.view[:SECT]):
-                                noisy.append(i)
-                        except WinIOError as e:
-                            self.io_error(e)
-                            unreadable.add(i)        # never written to, never restored
-                            buf.view[:] = bytes(self.size)
-                        saved.update(buf.view)
-                        f.write(buf.view)
-                        self.progress((i + 1) * self.size, self.n * self.size, t0)
-                    f.flush()
-                    os.fsync(f.fileno())
+                try:
+                    with open(bin_path, "wb") as f:
+                        for i, p in enumerate(pos):
+                            self.check_cancel()
+                            try:
+                                vol.read(buf, p, self.size)
+                                # A fake's missing memory often returns different noise on every read.
+                                vol.read(again, p, SECT)
+                                if bytes(again.view) != bytes(buf.view[:SECT]):
+                                    noisy.append(i)
+                            except WinIOError as e:
+                                self.io_error(e)
+                                unreadable.add(i)        # never written to, never restored
+                                buf.view[:] = bytes(self.size)
+                            saved.update(buf.view)
+                            f.write(buf.view)
+                            self.progress((i + 1) * self.size, self.n * self.size, t0)
+                        f.flush()
+                        os.fsync(f.fileno())
+                except OSError as e:
+                    if _disk_full(e):
+                        raise PCDiskFull(os.path.dirname(bin_path)) from e
+                    raise
             finally:
                 again.free()
             # From now until it is restored, no other program can change the saved data.

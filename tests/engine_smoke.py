@@ -362,6 +362,7 @@ def quick_suite(base):
 
     backup_safety_suite(base, L)
     audit_fix_suite(base, L)
+    pc_full_suite(base, L)
 
     dev = SimVolume(L)
     dev.deny_after_writes = 1 + 200                   # security software steps in part-way through
@@ -385,7 +386,12 @@ def quick_suite(base):
     dev = SimVolume(L)
     real_folder = engine.winio.app_data_folder
 
-    def broken_folder():
+    calls = []
+
+    def broken_folder():                      # fine for the free-space check, fails once the card is locked
+        calls.append(1)
+        if len(calls) == 1:
+            return real_folder()
         raise OSError(13, "Access is denied")
     engine.winio.app_data_folder = broken_folder
     orig_run_quick_folder = run_quick.__defaults__
@@ -538,6 +544,63 @@ def backup_safety_suite(base, L):
     open(tmp, "w").write("{")
     engine.pending_backups()
     check("unfinished backup (data file only) cleaned up", not os.path.exists(orphan) and not os.path.exists(tmp))
+
+
+def pc_full_suite(base, L):
+    print("Quick test: not enough space on the PC")
+    # Too little free space: stop before the card is even opened.
+    real_usage = engine.shutil.disk_usage
+    engine.shutil.disk_usage = lambda path: shutil._ntuple_diskusage(10**12, 10**12 - 50 * MiB, 50 * MiB)
+    dev = SimVolume(L)
+    try:
+        r, a, pend = run_quick(base, dev)
+    finally:
+        engine.shutil.disk_usage = real_usage
+    check("PC low on space: reported as pc_full", r.error_kind == "pc_full" and a["kind"] == "error",
+          f"{r.error_kind} {a['kind']}")
+    check("PC low on space: card not touched", getattr(dev, "writes", 0) == 0 and not dev.damaged_sectors() and pend == [],
+          getattr(dev, "writes", 0))
+    check("PC low on space: message says how much is free", "52 MB free" in (r.fatal_error or ""), r.fatal_error)
+    page = report.build_html(r.to_dict(), "Sim", 8)
+    check("PC low on space: report suggests freeing space", "Free up some space on this PC" in page)
+
+    # The PC's drive fills up while the card's data is being saved.
+    real_open = getattr(engine, "open", open)
+
+    class Full:
+        def __init__(self, f):
+            self.f, self.left = f, 40 * 64 * 1024
+
+        def write(self, b):
+            if self.left <= 0:
+                raise OSError(28, "There is not enough space on the disk", None, 112)
+            self.left -= len(b)
+            return self.f.write(b)
+
+        def __getattr__(self, k):
+            return getattr(self.f, k)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a_):
+            self.f.close()
+
+    def full_open(path, mode="r", *a_, **k_):
+        f = open(path, mode, *a_, **k_)
+        return Full(f) if str(path).endswith(".bin") and "w" in mode else f
+
+    engine.open = full_open
+    dev = SimVolume(L)
+    try:
+        r, a, pend = run_quick(base, dev)
+    finally:
+        del engine.open
+    check("PC fills up mid-save: reported as pc_full", r.error_kind == "pc_full" and a["kind"] == "error",
+          f"{r.error_kind} {a['kind']} {r.fatal_error}")
+    check("PC fills up mid-save: card unchanged, nothing left behind",
+          not dev.damaged_sectors() and pend == [] and os.listdir(os.path.join(base, "appdata")) == [],
+          os.listdir(os.path.join(base, "appdata")))
 
 
 def audit_fix_suite(base, L):
