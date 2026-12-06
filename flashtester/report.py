@@ -724,6 +724,20 @@ def _edge_print(html_path: str, pdf_path: str) -> bool:
     return os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 1000
 
 
+# Shown on screen only when the PDF couldn't be made, so people know how to get one; never printed.
+PDF_HINT = """<style>
+.pdf-hint { width:210mm; margin:6mm auto 0; padding:3.5mm 4.5mm; border-radius:1.5mm; background:#fdf6e7;
+  border-left:4px solid #b7791f; font-family:"Segoe UI", Arial, sans-serif; font-size:10pt; color:#1f2937; }
+@media screen { html, body { background:#e5e7eb; } .page { margin:6mm auto; background:#fff;
+  box-shadow:0 1px 4px rgba(0,0,0,.15); } }
+@media print { .pdf-hint { display:none; } }
+</style>
+<div class="pdf-hint"><b>This report is a web page, because the PDF version couldn’t be made on this computer.</b>
+To save it as a PDF, open your browser’s Print option (Ctrl+P), choose <i>Save as PDF</i> or
+<i>Microsoft Print to PDF</i> as the printer, and set the paper size to A4. This note won’t be printed.</div>
+"""
+
+
 def reports_folder() -> str:
     p = os.path.join(winio.documents_folder(), "Flash Tester Reports")
     os.makedirs(p, exist_ok=True)
@@ -757,5 +771,7 @@ def save_report(result: dict, brand: str = "", claimed_gb: float | None = None,
         os.remove(tmp_html)
         return pdf, a
     html_out = os.path.join(folder, name + ".html")
-    shutil.move(tmp_html, html_out)
+    with open(html_out, "w", encoding="utf-8") as f:
+        f.write(page.replace("<body>", "<body>\n" + PDF_HINT, 1))
+    os.remove(tmp_html)
     return html_out, a
