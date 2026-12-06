@@ -65,11 +65,11 @@ There is nothing to install. The single file is the whole app.
 
 The window has three numbered steps.
 
-1. **Card to test.** Insert the card, then pick it from the list. If it is not there, press **Refresh**.
-   Your card is the one that appeared when you plugged it in; the list shows its drive letter, name and
+1. **Card or USB drive to test.** Insert it, then pick it from the list. If it is not there, press **Refresh**.
+   It is the one that appeared when you plugged it in; the list shows its drive letter, name and
    size. Below the list the app shows its free space and how many files and folders are on it.
-2. **What does the card's label say?** Optional. Type the brand and model (for example
-   *SanDisk Ultra*) and the size printed on the card in GB (for example `128`; for a 1 TB card type
+2. **What does its label or packaging say?** Optional. Type the brand and model (for example
+   *SanDisk Ultra*) and the size printed on it in GB (for example `128`; for a 1 TB card type
    `1000`). These go in the report.
 3. **Type of test.** Pick the quick test or the full test (see the next section).
 
@@ -99,14 +99,14 @@ mouse button and choose **Eject**, then remove it.
 | What it checks | 256 spots spread over the card | Every part of the free space |
 | Finds fake cards | Yes, reliably | Yes |
 | Finds small faulty areas | Can miss them | Yes |
-| Your files | Kept | Kept, unless you tick *Delete all files on the card first* |
+| Your files | Kept | Kept, unless you tick *Delete all files on the drive first* |
 
 **Start with the quick test.** It answers the main question, "is this card fake?", in minutes.
 If it passes and you want to be completely sure, or you plan to store important photos on the card,
 run the full test as well.
 
 The full test only checks the card's **free space**. To check the whole card, copy your files off
-first, then tick **Delete all files on the card first, so the whole card is tested**. The app asks
+first, then tick **Delete all files on the drive first, so the whole drive is tested**. The app asks
 you twice before it deletes anything. Deleted files do not go to the Recycle Bin: they are gone.
 
 ### What the result means and what to do next
@@ -144,7 +144,7 @@ The **Raw data** folder next to them holds the same results in a technical forma
   out), the app tells you straight away, keeps the saved copy, and offers to put it back, also the
   next time you open the app. Don't use or reformat the card until that has been done.
 - **Full test:** your files stay on the card. The test only uses free space and deletes its test folder
-  at the end. The only exception is if you tick *Delete all files on the card first*.
+  at the end. The only exception is if you tick *Delete all files on the drive first*.
 - Even so, if the card holds the only copy of something important, **copy it to your PC first**. A
   fake or faulty card can lose files on its own, test or no test.
 
@@ -160,7 +160,7 @@ look like fixed hard drives and are not listed either. Try a USB card reader.
 The full test normally deletes it at the end. If the card was pulled out, or the PC or app crashed
 or lost power, it stays behind. It only holds test data: delete it.
 
-**"This card is write-protected."**
+**"This drive is write-protected."**
 Full-size SD cards have a small lock switch on the side. Slide it towards the metal contacts, take
 the card out, put it back and press **Refresh**.
 
@@ -232,7 +232,7 @@ in other programs is lost.
 
 **"The card has no free space to test."**
 The full test only uses free space. Use the quick test, which doesn't need any, or delete some files
-from the card, or tick *Delete all files on the card first*.
+from the card, or tick *Delete all files on the drive first*.
 
 **The app asks about a quick test that "was stopped before all of the card's original data was put back".**
 An earlier quick test did not finish putting the card's data back. Insert that same card and choose:
@@ -276,7 +276,7 @@ File Explorer's address bar) records why Edge didn't make the PDF.
 | | Needed |
 |---|---|
 | Operating system | Windows 10 or 11, 64-bit. Python is not needed; it is built into the `.exe`. |
-| PDF reports | Microsoft Edge from Program Files (run headless with its sandbox on, a temporary profile, and a 90 s limit after which Edge and its helper processes are ended). Printing is tried up to three times (after 3 s, then 10 s). Each try's outcome and Edge's own messages go to `%LOCALAPPDATA%\FlashMemoryTester\edge-print.log` (kept small). If all fail, the report is saved as HTML with an on-screen note on how to print it to PDF (hidden when printing). The report page carries a Content-Security-Policy that blocks scripts and loading anything. |
+| PDF reports | Microsoft Edge from Program Files (run headless with its sandbox on, a temporary profile, and a 90 s limit after which Edge and its helper processes are ended). On some PCs `msedge.exe` hands the job to another Edge process and exits at once, so after it exits the app waits up to 20 s for a complete PDF (checked by its start and end markers) before deciding the try failed. Printing is tried up to three times (after 3 s, then 10 s). Each try's outcome and Edge's own messages go to `%LOCALAPPDATA%\FlashMemoryTester\edge-print.log` (kept small). If all fail, the report is saved as HTML with an on-screen note on how to print it to PDF (hidden when printing). The report page carries a Content-Security-Policy that blocks scripts and loading anything. |
 | Permissions | None. Both tests run as the signed-in user, and the app refuses to run as administrator. |
 | Security software | The quick test opens the volume directly (`\\.\X:`) and writes to it. Behaviour-based protection (ransomware protection, some antivirus) may block that. Prefer the full test; if the quick test is needed, allow the exe only from an administrator-only folder, and only while testing. Note that the one-file exe unpacks its Python runtime to `%TEMP%` on every run, so an exclusion by path protects the launcher but not those files; a signed or installed (one-folder) build would be better for anyone who trusts it permanently. |
 | Card connection | A device Windows reports as **removable** (`DRIVE_REMOVABLE`) with a drive letter. |
@@ -318,7 +318,7 @@ real capacity.
 - Then fills the free space (minus a small safety margin of 4–64 MB) with files of stamped 4 KB
   blocks in `FlashTester-testdata`, and reads them all back.
 - Catches wrap-around of any size.
-- Existing files are not touched, unless *Delete all files on the card first* is ticked.
+- Existing files are not touched, unless *Delete all files on the drive first* is ticked.
 
 **Quick test** (samples spots across the card, the same general approach as other card-checking tools):
 - Opens the volume through its drive letter and locks it. If other programs have files open on it,

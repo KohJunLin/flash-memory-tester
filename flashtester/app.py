@@ -124,8 +124,11 @@ class App(tk.Tk):
         ttk.Label(outer, text="Checks SD cards and USB drives for fake capacity and faulty memory, "
                               "then writes a PDF report.", style="Sub.TLabel").pack(anchor="w")
 
+        # Packed first so it always keeps its place at the bottom, whatever appears above it.
+        ttk.Label(outer, text=f"Version {__version__}", style="Hint.TLabel").pack(side="bottom", anchor="e")
+
         # card
-        self._section(outer, "1.  Card to test")
+        self._section(outer, "1.  Card or USB drive to test")
         row = ttk.Frame(outer)
         row.pack(fill="x")
         self.drive_box = ttk.Combobox(row, textvariable=self.drive_choice, state="readonly")
@@ -139,7 +142,7 @@ class App(tk.Tk):
         self.drive_warn.pack(anchor="w")
 
         # label
-        self._section(outer, "2.  What does the card’s label say?  (optional, used in the report)")
+        self._section(outer, "2.  What does its label or packaging say?  (optional, used in the report)")
         row = ttk.Frame(outer)
         row.pack(fill="x")
         ttk.Label(row, text="Brand and model").pack(side="left")
@@ -157,8 +160,8 @@ class App(tk.Tk):
                                         variable=self.mode, command=self._update_mode,
                                         state="normal" if QUICK_TEST_ENABLED else "disabled")
         self.quick_rb.pack(anchor="w")
-        ttk.Label(outer, text="Checks 256 spots spread over the whole card, from start to end, and puts the "
-                              "original data back. Spots fake capacity reliably. Files on the card are kept."
+        ttk.Label(outer, text="Checks 256 spots spread over the whole drive, from start to end, and puts the "
+                              "original data back. Spots fake capacity reliably. Files on the drive are kept."
                   if QUICK_TEST_ENABLED else
                   "Turned off while it is being made safer. Use the full test, which checks every byte.",
                   style="Hint.TLabel", wraplength=740).pack(anchor="w", padx=(22, 0))
@@ -167,7 +170,7 @@ class App(tk.Tk):
         self.full_rb.pack(anchor="w", pady=(6, 0))
         self.full_hint = ttk.Label(outer, text="", style="Hint.TLabel", wraplength=740)
         self.full_hint.pack(anchor="w", padx=(22, 0))
-        self.wipe_cb = ttk.Checkbutton(outer, text="Delete all files on the card first, so the whole card is tested",
+        self.wipe_cb = ttk.Checkbutton(outer, text="Delete all files on the drive first, so the whole drive is tested",
                                        variable=self.wipe, command=self._update_drive_info)
         self.wipe_cb.pack(anchor="w", padx=(22, 0), pady=(2, 0))
 
@@ -208,8 +211,6 @@ class App(tk.Tk):
         self.verdict_lbl = ttk.Label(res, text="", style="Verdict.TLabel", wraplength=560)
         self.verdict_lbl.pack(side="left", anchor="w")
         self.report_btn = ttk.Button(res, text="Open report", command=self.open_report)
-
-        ttk.Label(outer, text=f"Version {__version__}", style="Hint.TLabel").pack(side="bottom", anchor="e")
         self._update_mode()
 
     # ------------------------------------------------------------ drives
@@ -243,8 +244,8 @@ class App(tk.Tk):
             return (f"This app is running from {d.letter}: (or keeps its files there), so it can’t test that drive. "
                     "Copy FlashMemoryTester.exe to your PC, for example the Desktop, and run it from there.")
         if d.write_protected:
-            return ("This card is write-protected. If it is an SD card, slide the small lock switch on its side "
-                    "towards the metal contacts, then remove and reinsert it and press Refresh.")
+            return ("This drive is write-protected. If it is a full-size SD card, slide the small lock switch on its "
+                    "side towards the metal contacts, then remove and reinsert it and press Refresh.")
         return None
 
     def drive_caution(self, d: winio.DriveInfo) -> str | None:
@@ -252,7 +253,7 @@ class App(tk.Tk):
         if d.partly_covered:
             return (f"{d.letter}: covers only {winio.fmt_gb(d.partition_length)} of this "
                     f"{winio.fmt_gb(d.disk_size)} device. The rest (another partition or unformatted space) "
-                    "won’t be tested, so a fake card could still pass.")
+                    "won’t be tested, so a fake drive could still pass.")
         return None
 
     def _update_drive_info(self):
@@ -268,7 +269,7 @@ class App(tk.Tk):
         if d.disk_size:
             txt += f"  ·  device reports {d.disk_size:,} bytes"
         if files:
-            txt += f"  ·  {files} file(s)/folder(s) on the card"
+            txt += f"  ·  {files} file(s)/folder(s) on the drive"
         self.drive_info.config(text=txt)
         self._update_mode()
 
@@ -279,11 +280,11 @@ class App(tk.Tk):
         if d:
             space = d.total if (self.wipe.get() or not d.entries) else d.free
             fast, slow = space / 30e6 + space / 60e6, space / 8e6 + space / 18e6
-            msg = (f"Writes test data to all {'of the card' if space == d.total else 'free space'} "
+            msg = (f"Writes test data to all {'of the drive' if space == d.total else 'free space'} "
                    f"({winio.fmt_gb(space)}) and reads it all back. Expect roughly {fmt_time(fast)} to "
-                   f"{fmt_time(slow)}, depending on the card’s speed. No administrator permission needed.")
+                   f"{fmt_time(slow)}, depending on the drive’s speed. No administrator permission needed.")
             if d.entries and not self.wipe.get():
-                msg += f" Only free space is tested; files already on the card are kept."
+                msg += f" Only free space is tested; files already on the drive are kept."
         else:
             msg = "Writes test data to all free space and reads it all back. Slow, but checks everything."
         self.full_hint.config(text=msg)
@@ -303,14 +304,14 @@ class App(tk.Tk):
     def _offer_backups(self):
         pending = engine.pending_backups()
         if pending and not QUICK_TEST_ENABLED:
-            messagebox.showinfo(APP_NAME, "An earlier quick test was interrupted, and the card data it saved "
+            messagebox.showinfo(APP_NAME, "An earlier quick test was interrupted, and the data it saved from the drive "
                                 f"is still in:\n{winio.app_data_folder()}\n\nThis version can’t put it back. "
-                                "If the card works normally, you can delete that folder.")
+                                "If the drive works normally, you can delete that folder.")
             return
         for meta in pending:
             if not meta.get("_valid"):
                 # Old format (earlier versions) or damaged: never write it to a card.
-                if messagebox.askyesno(APP_NAME, "Saved card data from an interrupted quick test can’t be put back "
+                if messagebox.askyesno(APP_NAME, "Data saved from a drive by an interrupted quick test can’t be put back "
                                        "(it is from an older version of the app, or damaged).\n\n"
                                        "Delete it? (Choose No to keep it in "
                                        f"{winio.app_data_folder()}.)", icon="warning"):
@@ -320,11 +321,11 @@ class App(tk.Tk):
             label = winio.clean_text(str(meta.get("label") or "no label"))[:40]
             ans = messagebox.askyesnocancel(
                 APP_NAME,
-                f"A quick test of the card in drive {meta['letter']}: ({label}, {winio.fmt_gb(meta['length'])}) "
-                f"started {when} was stopped before all of the card’s original data was put back.\n\n"
-                "Yes: put it back now. Insert that card first. Only spots that still hold the test’s data are "
-                "changed, so nothing else on the card is overwritten.\n"
-                "No: delete the saved data (only if you have reformatted the card, or don’t need its files).\n"
+                f"A quick test of drive {meta['letter']}: ({label}, {winio.fmt_gb(meta['length'])}) "
+                f"started {when} was stopped before all of the drive’s original data was put back.\n\n"
+                "Yes: put it back now. Insert that card or USB drive first. Only spots that still hold the "
+                "test’s data are changed, so nothing else on it is overwritten.\n"
+                "No: delete the saved data (only if you have reformatted the drive, or don’t need its files).\n"
                 "Cancel: ask again next time.", icon="warning")
             if ans is None:
                 continue
@@ -404,7 +405,7 @@ class App(tk.Tk):
         # re-read the drive in case the card was swapped since the list was refreshed
         fresh = winio.get_drive_info(d.letter)
         if fresh is None:
-            messagebox.showwarning(APP_NAME, f"Drive {d.letter}: is no longer available. Insert the card and press Refresh.")
+            messagebox.showwarning(APP_NAME, f"Drive {d.letter}: is no longer available. Insert it again and press Refresh.")
             self.refresh_drives()
             return
         d = fresh
@@ -417,7 +418,7 @@ class App(tk.Tk):
         if mode == "quick" and not QUICK_TEST_ENABLED:
             return
         if QUICK_TEST_ENABLED and self._pending_for(d):
-            messagebox.showwarning(APP_NAME, "Original data saved by an earlier quick test of this card (or of "
+            messagebox.showwarning(APP_NAME, "Original data saved by an earlier quick test of this drive (or of "
                                              f"drive {d.letter}:) hasn’t been put back yet. Put it back (or delete "
                                              "it) before testing again.")
             self._check_backups()
@@ -429,16 +430,16 @@ class App(tk.Tk):
         if caution:
             lines += ["Note: " + caution, ""]
         if mode == "quick":
-            lines += ["The quick test locks the card for a few minutes. Close any windows or programs using it.",
-                      "Files on the card are kept: the original data at each test spot is saved on this PC first and "
+            lines += ["The quick test locks the drive for a few minutes. Close any windows or programs using it.",
+                      "Files on the drive are kept: the original data at each test spot is saved on this PC first and "
                       "put back afterwards.",
-                      "Do not remove the card until the test has finished. If it is interrupted, the app offers to "
+                      "Do not remove the drive until the test has finished. If it is interrupted, the app offers to "
                       "put the data back the next time it starts."]
         else:
             if self.wipe.get() and d.entries:
                 lines += [f"ALL {len(d.entries)} FILE(S) AND FOLDER(S) ON {d.letter}: WILL BE PERMANENTLY DELETED.", ""]
-            lines += ["The card’s free space will be filled with test data, which is removed again at the end.",
-                      "Do not remove the card until the test has finished. The computer will be kept awake."]
+            lines += ["The drive’s free space will be filled with test data, which is removed again at the end.",
+                      "Do not remove the drive until the test has finished. The computer will be kept awake."]
         lines += ["", "Start the test?"]
         if not messagebox.askyesno(APP_NAME, "\n".join(lines), icon="warning" if self.wipe.get() else "question"):
             return
@@ -449,8 +450,8 @@ class App(tk.Tk):
                 return
         # The dialogs can stay open indefinitely: make sure it's still the same card.
         if not d.same_card(winio.get_drive_info(d.letter)) or not winio.is_testable_removable(d.letter):
-            messagebox.showwarning(APP_NAME, f"Drive {d.letter}: changed while you were deciding (card removed or "
-                                             "swapped). Nothing was started. Check the card and try again.")
+            messagebox.showwarning(APP_NAME, f"Drive {d.letter}: changed while you were deciding (removed or "
+                                             "swapped). Nothing was started. Check the drive and try again.")
             self.refresh_drives()
             return
 
@@ -514,7 +515,22 @@ class App(tk.Tk):
                 getattr(self, f"_on_{kind}", lambda **k: None)(**data)
         except queue.Empty:
             pass
+        self._fit_height()
         self.after(150, self._pump)
+
+    def _fit_height(self):
+        """Grow the window when its content grows (a verdict, a warning), so nothing is cut off."""
+        try:
+            if self.state() == "zoomed":
+                return
+            need = self.winfo_reqheight()
+            min_w, min_h = self.minsize()
+            if need > min_h:
+                self.minsize(min_w, need)
+            if self.winfo_height() < need:
+                self.geometry(f"{self.winfo_width()}x{need}")
+        except tk.TclError:
+            pass
 
     def _on_phase(self, name, total):
         self.phase_name, self.phase_total = name, total
@@ -558,22 +574,22 @@ class App(tk.Tk):
         if analysis:
             kind = analysis["kind"]
             text = {"pass": "Passed: no problems found.",
-                    "partial_pass": "Passed for the part tested, but only part of the card could be reached.",
-                    "fake": f"Not genuine: only about {winio.fmt_gb(analysis.get('usable'), 1)} of the card actually works.",
-                    "faulty": "Faulty: parts of the card do not store data reliably.",
-                    "not_saving": "Faulty: the card is not saving new data (it has likely locked itself read-only). "
+                    "partial_pass": "Passed for the part tested, but only part of the drive could be reached.",
+                    "fake": f"Not genuine: only about {winio.fmt_gb(analysis.get('usable'), 1)} of the drive actually works.",
+                    "faulty": "Faulty: parts of the drive do not store data reliably.",
+                    "not_saving": "Faulty: the drive is not saving new data (it has likely locked itself read-only). "
                                   "Copy off any files you need.",
-                    "incomplete": ("Stopped: the card was disconnected during the test." if result.disconnected else
+                    "incomplete": ("Stopped: the drive was disconnected during the test." if result.disconnected else
                                    "Test incomplete: see the report for what was checked."),
                     "error": "The test could not run (the reason is shown in a message box and in the report)."}[kind]
             self.verdict_lbl.config(text=text, foreground=VERDICT_COLORS[kind])
             if kind == "error" and result.fatal_error:
                 messagebox.showwarning(APP_NAME, f"The test could not run.\n\n{result.fatal_error}")
         if getattr(result, "backup_kept", False):
-            self.verdict_lbl.config(text="Some of the card’s original data could not be put back yet.",
+            self.verdict_lbl.config(text="Some of the drive’s original data could not be put back yet.",
                                     foreground=VERDICT_COLORS["error"])
-            messagebox.showwarning(APP_NAME, "Some of the card’s original data could not be put back, so it is "
-                                             "still saved on this PC. Don’t use or reformat the card yet.\n\n"
+            messagebox.showwarning(APP_NAME, "Some of the drive’s original data could not be put back, so it is "
+                                             "still saved on this PC. Don’t use or reformat the drive yet.\n\n"
                                              "The app will now offer to put it back. If that fails too, see the "
                                              "report for why, fix that, and restart the app to try again.")
             self.after(200, self._check_backups)
@@ -581,6 +597,8 @@ class App(tk.Tk):
         self.detail_lbl.config(text=f"Report saved to {path}" if path else f"The report could not be created: {error}")
         if path:
             self.report_btn.pack(side="right")
+        self._fit_height()
+        if path:
             self.open_report()
         if self.closing:
             self.destroy()
@@ -600,7 +618,7 @@ class App(tk.Tk):
         self.canvas.delete("all")
         if not self.cells:
             self.canvas.create_text(4, self.map_h // 2, anchor="w", fill="#8a94a3", font=("Segoe UI", 9),
-                                    text="A map of the card appears here during the test.")
+                                    text="A map of the drive appears here during the test.")
             return
         for i in range(len(self.cells)):
             self._draw_cell(i)

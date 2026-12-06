@@ -54,12 +54,12 @@ class Cancelled(Exception):
 
 class DeviceDisconnected(RuntimeError):
     def __init__(self):
-        super().__init__("The card was disconnected during the test, or the card reader stopped responding.")
+        super().__init__("The drive was disconnected during the test, or the card reader stopped responding.")
 
 
 class WriteProtected(RuntimeError):
     def __init__(self):
-        super().__init__("The card is write-protected. If it is an SD card, slide the small lock switch on its "
+        super().__init__("The drive is write-protected. If it is a full-size SD card, slide the small lock switch on its "
                          "side towards the metal contacts, then insert it again.")
 
 
@@ -68,8 +68,8 @@ class WritesDeniedByPolicy(RuntimeError):
 
     def __init__(self):
         super().__init__("Windows is set up not to allow writing to removable drives (a policy often used on work "
-                         "or school computers), so neither test can run. Nothing on the card was changed. Ask "
-                         "whoever manages this computer, or test the card on another one.")
+                         "or school computers), so neither test can run. Nothing on the drive was changed. Ask "
+                         "whoever manages this computer, or test the drive on another one.")
 
 
 def _error_text(e: BaseException) -> str:
@@ -287,9 +287,9 @@ def wipe_drive(drive: winio.DriveInfo, log: Event | None = None) -> None:
         except OSError as e:
             # Without the file's name: it belongs to the card's owner and would end up in the report.
             reason = (e.strerror or "unknown error").rstrip(".")
-            raise OSError(e.errno, f"A file or folder on the card could not be deleted ({reason})") from e
+            raise OSError(e.errno, f"A file or folder on the drive could not be deleted ({reason})") from e
     if log:
-        log("log", text="Deleted existing files on the card.")
+        log("log", text="Deleted existing files on the drive.")
 
 
 def _force_remove(func, path, exc):
@@ -323,8 +323,8 @@ class FullTest(_Base):
                 if now is None:
                     raise DeviceDisconnected()
                 if not self.drive.same_card(now) or not winio.is_testable_removable(self.drive.letter):
-                    raise RuntimeError(f"Drive {self.drive.letter}: is no longer the card you confirmed, so "
-                                       "nothing was deleted or changed. Check the card and start the test again.")
+                    raise RuntimeError(f"Drive {self.drive.letter}: is no longer the drive you confirmed, so "
+                                       "nothing was deleted or changed. Check the drive and start the test again.")
                 if self.wipe_first:
                     self.phase("Deleting existing files", 0)
                     wipe_drive(self.drive, self.emit)
@@ -347,8 +347,8 @@ class FullTest(_Base):
             total = fresh.free - headroom
             total -= total % FULL_CHUNK
             if total <= 0:
-                raise RuntimeError("The card has no free space to test. Delete its files, or tick "
-                                   "'Delete all files on the card first'.")
+                raise RuntimeError("The drive has no free space to test. Delete its files, or tick "
+                                   "'Delete all files on the drive first'.")
             res.planned_bytes = total
             res.cells = ["untested"] * MAP_CELLS
             self.cell_size = total / MAP_CELLS
@@ -367,7 +367,7 @@ class FullTest(_Base):
                     break
                 except OSError as e:
                     if not self.device_alive() or attempt == 2:
-                        res.notes.append(f"The test folder {TEST_DIR} could not be removed from the card "
+                        res.notes.append(f"The test folder {TEST_DIR} could not be removed from the drive "
                                          f"({winio.describe(e)}). You can delete it yourself.")
                         break
                     time.sleep(1)
@@ -393,7 +393,7 @@ class FullTest(_Base):
         res = self.res
         path = os.path.join(self.dir, "probe.dat")
         buf = AlignedBuffer(FULL_CHUNK)
-        self.phase("Checking the card saves data", 0)
+        self.phase("Checking the drive saves data", 0)
         reads = []
         try:
             for attempt, rid in enumerate((self.run_id, self.run_id ^ 0x5A5A5A5A5A5A5A5A)):
@@ -473,7 +473,7 @@ class FullTest(_Base):
                             h.write(buf, FULL_CHUNK)
                         except WinIOError as e:
                             if e.errno in (winio.ERROR_DISK_FULL, winio.ERROR_HANDLE_DISK_FULL):
-                                res.notes.append(f"The card ran out of space after {winio.fmt_gb(off + pos)}.")
+                                res.notes.append(f"The drive ran out of space after {winio.fmt_gb(off + pos)}.")
                             else:
                                 self.io_error(e)
                                 res.write_errors += 1
@@ -618,7 +618,7 @@ SECURITY_ADVICE = ("This is usually security software (antivirus or ransomware p
                    "Files), and remove the permission again after testing.")
 
 
-RESTORE_ADVICE = ("Don't use, delete files from or reformat the card until the data is back. If security software "
+RESTORE_ADVICE = ("Don't use, delete files from or reformat the drive until the data is back. If security software "
                   "is blocking the app, putting the data back needs the same direct access: allow the app there "
                   "for now (only if you downloaded it from the official release page, and keep it in a folder only "
                   "administrators can change, such as Program Files), try again, then remove the permission.")
@@ -628,13 +628,13 @@ class QuickTestBlocked(RuntimeError):
     error_kind = "blocked"
 
     def __init__(self, detail: str):
-        super().__init__("Windows did not let this app write to the card directly, which the quick test needs. "
-                         f"Nothing on the card was changed. {SECURITY_ADVICE} Details: {detail}")
+        super().__init__("Windows did not let this app write to the drive directly, which the quick test needs. "
+                         f"Nothing on the drive was changed. {SECURITY_ADVICE} Details: {detail}")
 
 
 class WritesBlockedMidway(QuickTestBlocked):
     def __init__(self):
-        RuntimeError.__init__(self, "Windows stopped letting the app write to the card part-way through the "
+        RuntimeError.__init__(self, "Windows stopped letting the app write to the drive part-way through the "
                                     "test, so it was stopped without a result. This is usually security software "
                                     "(antivirus or ransomware protection) that stops programs writing to disks "
                                     "directly.")
@@ -652,7 +652,7 @@ class PCDiskFull(RuntimeError):
         drive = os.path.splitdrive(folder)[0] or folder
         have = f" It has {free / 1e6:,.0f} MB free." if free is not None else ""
         super().__init__(f"The quick test needs about {QUICK_PC_SPACE / 1e6:,.0f} MB free on this PC's drive "
-                         f"{drive} to keep a copy of the card's data while it runs.{have} Nothing on the card was "
+                         f"{drive} to keep a copy of the drive's data while it runs.{have} Nothing on the drive was "
                          "changed. Free up some space on that drive, or use the full test, which needs no space "
                          "on the PC.")
 
@@ -665,8 +665,8 @@ class CardInUse(RuntimeError):
     error_kind = "in_use"
 
     def __init__(self):
-        super().__init__("Another program is using the card, so the quick test can't lock it. Close any "
-                         "programs, documents or File Explorer windows using the card and try again.")
+        super().__init__("Another program is using the drive, so the quick test can't lock it. Close any "
+                         "programs, documents or File Explorer windows using the drive and try again.")
 
 
 def _backup_paths(run_id: int):
@@ -892,9 +892,9 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
         return False, "This saved data is incomplete or damaged, so it can't be put back safely."
     letter = backup_card_letter(meta)
     if not winio.is_testable_removable(letter) or letter in winio.app_drive_letters():
-        return False, f"Insert the card that was tested (it was drive {meta['letter'].upper()}:) and try again."
+        return False, f"Insert the card or USB drive that was tested (it was drive {meta['letter'].upper()}:) and try again."
     info = winio.get_drive_info(letter)          # None if the test left the file system unreadable
-    other = f"The card in {letter}: is not the one that was being tested. Insert that card and try again."
+    other = f"The drive in {letter}: is not the one that was being tested. Insert that drive and try again."
     if info is not None and meta.get("serial") and info.serial != meta["serial"]:
         return False, other
     if info is not None and meta.get("volume_serial") and info.volume_serial != meta["volume_serial"]:
@@ -920,9 +920,9 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
         try:
             vol = _LockedVolume(letter)
         except (WinIOError, RuntimeError) as e:
-            return False, f"Could not open the card in {letter}: ({winio.describe(e)})."
+            return False, f"Could not open the drive in {letter}: ({winio.describe(e)})."
         if vol.length != meta["length"] or (vol.serial and meta.get("serial") and vol.serial != meta["serial"]):
-            return False, f"The card in {letter}: is not the one that was being tested. Insert that card and try again."
+            return False, f"The drive in {letter}: is not the one that was being tested. Insert that drive and try again."
 
         # 1. look at every spot first, and write nothing unless this test's data is really there
         todo, unknown, foreign = [], [], 0
@@ -935,7 +935,7 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
                 vol.read(chk, p, size)
             except WinIOError:
                 if not vol.alive():
-                    return False, "The card was disconnected. Insert it and try again."
+                    return False, "The drive was disconnected. Insert it and try again."
                 unknown.append(i)
                 continue
             state = judge.state(bytes(chk.view), bytes(buf.view), p)
@@ -946,8 +946,8 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
         if not todo and foreign:
             # Nothing of this test is left anywhere readable, and something else is: a different card,
             # or this one was reformatted or used since. Unreadable spots don't change that.
-            return False, (f"The card in {letter}: doesn't hold this test's data any more, so nothing was "
-                           "changed. It may be a different card, or the card was reformatted or used since. "
+            return False, (f"The drive in {letter}: doesn't hold this test's data any more, so nothing was "
+                           "changed. It may be a different drive, or the drive was reformatted or used since. "
                            "If so, choose No next time to delete the saved data.")
         if not todo and not unknown:
             nothing_needed = True
@@ -972,7 +972,7 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
             st = _put_back(vol, buf, chk, pos[i], data)
             if st == "refused":
                 if not vol.alive():
-                    return False, "The card was disconnected while restoring. Insert it and try again."
+                    return False, "The drive was disconnected while restoring. Insert it and try again."
                 refused += 1
             elif st == "unconfirmed":
                 unconfirmed += 1
@@ -990,17 +990,17 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
             src.close()
     if nothing_needed:
         discard_backup(meta)                  # after the saved file was closed, so it can be deleted
-        return True, "The card already holds its original data, so nothing needed putting back."
+        return True, "The drive already holds its original data, so nothing needed putting back."
     if refused:
         return False, (f"{refused} spot(s) could not be put back. The saved data is kept, so you can try again. "
                        + RESTORE_ADVICE)
     discard_backup(meta)
-    msg = "The card's original data was put back."
+    msg = "The drive's original data was put back."
     if foreign:
         msg += (f" Parts of {foreign} spot(s) held other data and were left as they are (normal on a fake "
-                "card; otherwise the card was used after the test).")
+                "drive; otherwise the drive was used after the test).")
     if unconfirmed:
-        msg += (f" {unconfirmed} spot(s) don't read back correctly, which usually means the card is faulty "
+        msg += (f" {unconfirmed} spot(s) don't read back correctly, which usually means the drive is faulty "
                 "or fake.")
     return True, msg
 
@@ -1063,8 +1063,8 @@ class QuickTest(_Base):
             raise WriteProtected()
         if not self.drive.same_card(now) or not winio.is_testable_removable(self.drive.letter) \
                 or self.drive.letter in winio.app_drive_letters():
-            raise RuntimeError(f"Drive {self.drive.letter}: is no longer the card you confirmed, so nothing was "
-                               "changed. Check the card and start the test again.")
+            raise RuntimeError(f"Drive {self.drive.letter}: is no longer the drive you confirmed, so nothing was "
+                               "changed. Check the drive and start the test again.")
         folder = winio.app_data_folder()
         free = shutil.disk_usage(folder).free
         if free < QUICK_PC_SPACE:
@@ -1079,8 +1079,8 @@ class QuickTest(_Base):
                 (vol.serial and now.serial and vol.serial != now.serial):
             vol.close()
             self.vol = None
-            raise RuntimeError(f"Drive {self.drive.letter}: is no longer the card you confirmed, so nothing was "
-                               "changed. Check the card and start the test again.")
+            raise RuntimeError(f"Drive {self.drive.letter}: is no longer the drive you confirmed, so nothing was "
+                               "changed. Check the drive and start the test again.")
         bin_path = json_path = None
         buf = exp = backup = None
         pos: list[int] = []
@@ -1093,7 +1093,7 @@ class QuickTest(_Base):
             length = vol.length
             pos = quick_positions(length, self.n, self.size)
             if len(pos) < 2:
-                raise RuntimeError("This card is too small for the quick test. Use the full test.")
+                raise RuntimeError("This drive is too small for the quick test. Use the full test.")
             self.n = res.samples = len(pos)
             res.planned_bytes = self.n * self.size
             res.cells = ["untested"] * self.n
@@ -1102,14 +1102,14 @@ class QuickTest(_Base):
             res.drive["sample_positions"] = pos
 
             # 0. can we write at all? Write one sector back with its own content: harmless either way.
-            self.phase("Checking the card can be written to", 0)
+            self.phase("Checking the drive can be written to", 0)
             small = AlignedBuffer(SECT)
             try:
                 try:
                     vol.read(small, pos[0], SECT)
                 except WinIOError as e:
                     self.io_error(e)          # unplugged raises its own error
-                    raise RuntimeError(f"The card could not be read, so it was not tested. ({winio.describe(e)})") from e
+                    raise RuntimeError(f"The drive could not be read, so it was not tested. ({winio.describe(e)})") from e
                 try:
                     vol.write(small, pos[0], SECT)
                 except WinIOError as e:
@@ -1118,13 +1118,13 @@ class QuickTest(_Base):
                         if winio.removable_writes_denied():
                             raise WritesDeniedByPolicy() from e
                         raise QuickTestBlocked(winio.describe(e)) from e
-                    raise RuntimeError("The card refused a test write, so it was not tested. Nothing on it was "
-                                       f"changed. The card may be faulty or locked. ({winio.describe(e)})") from e
+                    raise RuntimeError("The drive refused a test write, so it was not tested. Nothing on it was "
+                                       f"changed. The drive may be faulty or locked. ({winio.describe(e)})") from e
             finally:
                 small.free()
 
             # 1. save the original contents of every spot (kept on this PC until restored)
-            self.phase("Saving the card's original data", self.n * self.size)
+            self.phase("Saving the drive's original data", self.n * self.size)
             t0 = time.time()
             noisy: list[int] = []
             again = AlignedBuffer(SECT)
@@ -1164,8 +1164,8 @@ class QuickTest(_Base):
                 h.update(buf.view)
             self._bin_sha = h.hexdigest()
             if self._bin_sha != saved.hexdigest():   # changed between saving and locking it
-                raise RuntimeError("The card's data saved on this PC was changed by another program, so the test "
-                                   "was stopped before anything on the card was changed.")
+                raise RuntimeError("The drive's data saved on this PC was changed by another program, so the test "
+                                   "was stopped before anything on the drive was changed.")
             meta = {"version": BACKUP_VERSION, "letter": self.drive.letter, "serial": self.drive.serial,
                     "label": self.drive.label, "volume_serial": self.drive.volume_serial,
                     "length": length, "bin_sha256": self._bin_sha, "positions": pos,
@@ -1206,7 +1206,7 @@ class QuickTest(_Base):
             res.write_speed = ok_bytes / res.write_seconds if res.write_seconds else 0
             attempted = [i for i in range(self.n) if i not in unreadable]
             if attempted and not res.cancelled and all(i in write_failed for i in attempted):
-                res.notes.insert(0, "The card refused every test write.")
+                res.notes.insert(0, "The drive refused every test write.")
 
             # 3. read every spot back
             if not res.cancelled:
@@ -1283,9 +1283,9 @@ class QuickTest(_Base):
                         pass
             else:
                 res.backup_kept = True
-                res.notes.insert(0, "Some of the card's original data could not be put back. It is saved on "
+                res.notes.insert(0, "Some of the drive's original data could not be put back. It is saved on "
                                     "this PC, and the app offers to put it back (also the next time it starts). "
-                                    "Don't use the card until then.")
+                                    "Don't use the drive until then.")
             res.unreadable_samples = len(unreadable)
             if res.cells:                          # after restoring, which can find more faulty spots
                 res.bad_samples = sum(c in ("bad", "partial") for c in res.cells)
@@ -1365,7 +1365,7 @@ class QuickTest(_Base):
         res.restore_problems = 0
         refused = keep = lost = unchecked = 0
         judge = _SpotJudge(Pattern(self.run_id, self.size), pos, self.size)
-        self.phase("Restoring the card's original data", len(pos) * self.size)
+        self.phase("Restoring the drive's original data", len(pos) * self.size)
         t0 = time.time()
         data = []
         h = hashlib.sha256()
@@ -1413,7 +1413,7 @@ class QuickTest(_Base):
             res.notes.append(f"{keep} working spot(s) still held test data after restoring.")
         if lost:
             res.notes.append(f"{lost} spot(s) that passed the test could not store their original data again "
-                             "afterwards, so the card is faulty there.")
+                             "afterwards, so the drive is faulty there.")
         if unchecked:
             res.notes.append(f"{unchecked} spot(s) that were not checked before the test stopped could not store "
                              "their original data again, which suggests a fault there.")

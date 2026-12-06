@@ -149,14 +149,14 @@ def full_suite(base):
 
     r, a, left = run_full(os.path.join(base, "f-swap"), "healthy", wipe=True, swap=True)
     check("card swapped before wipe: nothing deleted", left == ["photo.jpg"], left)
-    check("card swapped before wipe: clear error", "no longer the card" in (r.fatal_error or ""), r.fatal_error)
+    check("card swapped before wipe: clear error", "no longer the drive" in (r.fatal_error or ""), r.fatal_error)
     folder = os.path.join(base, "f-swap")
     os.makedirs(os.path.join(folder, engine.TEST_DIR))          # the other card's own test folder
     sim = make_sim_drive(folder, FULL_TOTAL)
     engine.winio.get_drive_info = lambda letter: dataclasses.replace(sim, volume_serial=sim.volume_serial + 1)
     r = engine.FullTest(sim, lambda *a_, **k_: None, threading.Event(), wipe_first=True).run()
     check("card swapped before wipe: its own test folder is left alone",
-          engine.TEST_DIR in os.listdir(folder) and "no longer the card" in (r.fatal_error or ""), os.listdir(folder))
+          engine.TEST_DIR in os.listdir(folder) and "no longer the drive" in (r.fatal_error or ""), os.listdir(folder))
 
     r, a, _ = run_full(os.path.join(base, "f-discard"), "discard", capacity=192 * MiB)
     check("fake (discards data) detected", a["kind"] == "fake", a["kind"])
@@ -626,7 +626,7 @@ def audit_fix_suite(base, L):
     r, a, pend = run_quick(base, dev)
     page = report.build_html(r.to_dict(), "Sim", 8)
     check("backup kept: report never says 'used normally'", "can be used normally" not in page and
-          "Don’t use, delete files from or reformat the card yet" in page, a["kind"])
+          "Don’t use, delete files from or reformat the drive yet" in page, a["kind"])
     check("backup kept: verdict box isn't green", 'class="verdict v-good"' not in page)
     for m in engine.pending_backups():
         engine.discard_backup(m)
@@ -659,7 +659,7 @@ def audit_fix_suite(base, L):
     dev.serial = "OTHER"
     r, a, pend = run_quick(base, dev)
     check("card swapped just before locking: stopped, nothing written",
-          "no longer the card" in (r.fatal_error or "") and not dev.store and pend == [], r.fatal_error)
+          "no longer the drive" in (r.fatal_error or "") and not dev.store and pend == [], r.fatal_error)
 
     # #9: a card that refuses every test write is judged, not "could not run"
     dev = SimVolume(L)
@@ -858,6 +858,53 @@ def small_card_suite(base):
 
 
 # =================================================================== report-only cases
+def edge_handoff_suite(base):
+    print("PDF: Edge hands the job to another process")
+    import subprocess as sp
+    import time as tm
+    pdf_bytes = b"%PDF-1.7" + bytes([10]) + b"x" * 5000 + bytes([10]) + b"%%EOF" + bytes([10])
+
+    class FakeEdge:
+        """msedge.exe that exits at once; the PDF turns up after `delay` seconds (or never)."""
+        def __init__(self, args, **kw):
+            out = next(a.split("=", 1)[1] for a in args if a.startswith("--print-to-pdf="))
+            self.pid = 0
+            if FakeEdge.delay is not None:
+                def later():
+                    tm.sleep(FakeEdge.delay)
+                    with open(out + ".part", "wb") as f:
+                        f.write(pdf_bytes)
+                    os.replace(out + ".part", out)
+                threading.Thread(target=later, daemon=True).start()
+
+        def wait(self, timeout=None):
+            return 0
+
+    real = (report.subprocess.Popen, report.find_edge, report.EDGE_AFTER_EXIT, report.time.sleep)
+    report.subprocess.Popen, report.find_edge = FakeEdge, lambda: "msedge.exe"
+    folder = os.path.join(base, "edge")
+    os.makedirs(folder, exist_ok=True)
+    html_path, pdf_path = os.path.join(folder, "r.html"), os.path.join(folder, "r.pdf")
+    open(html_path, "w").write("<html></html>")
+    try:
+        FakeEdge.delay = 2
+        t = tm.time()
+        ok = report.html_to_pdf(html_path, pdf_path)
+        check("Edge exits at once, PDF comes 2 s later: PDF used", ok and os.path.exists(pdf_path),
+              f"{ok} {tm.time() - t:.1f}s")
+        check("...on the first try", tm.time() - t < 8, f"{tm.time() - t:.1f}s")
+        os.remove(pdf_path)
+        FakeEdge.delay = None
+        report.EDGE_AFTER_EXIT = 1
+        report.time.sleep = lambda s_: real[3](min(s_, 0.25))
+        t = tm.time()
+        ok = report.html_to_pdf(html_path, pdf_path)
+        check("Edge never makes the PDF: gives up, not stuck", not ok and tm.time() - t < 15, f"{tm.time() - t:.1f}s")
+    finally:
+        report.subprocess.Popen, report.find_edge, report.EDGE_AFTER_EXIT, report.time.sleep = real
+    check("half-written PDF isn't taken as done", report._pdf_complete(html_path) is None)
+
+
 def report_suite():
     print("Report")
     base = dict(mode="full", started="2026-12-05T10:00:00", finished="2026-12-05T11:00:00", completed=True,
@@ -899,6 +946,7 @@ if __name__ == "__main__":
             setattr(winio, k, v)
         quick_suite(work)
         report_suite()
+        edge_handoff_suite(work)
     finally:
         for k, v in originals.items():
             setattr(winio, k, v)

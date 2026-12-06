@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import json
+import glob
 import os
 import pathlib
 import re
@@ -260,7 +261,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     reported = a["reported"]
     when = datetime.fromisoformat(r["started"]) if r.get("started") else datetime.now()
     date_s = f"{when.day} {when:%B %Y}"
-    card = esc(brand) if brand else "Unbranded or unknown card"
+    card = esc(brand) if brand else "Unbranded or unknown drive"
     claimed_s = f"{claimed_gb:g} GB" if claimed_gb else "Not given"
     n = r.get("samples", 0)
 
@@ -269,68 +270,68 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     ignored = r.get("writes_ignored", False)
     if kind == "pass" and not quick:
         head = f"Passed. All {gb(tested)} of storage tested works correctly."
-        summ = ("Every byte written to the card was read back exactly as written. No sign of fake capacity "
+        summ = ("Every byte written to the drive was read back exactly as written. No sign of fake capacity "
                 "or faulty memory was found.")
     elif kind == "pass":
-        head = f"No problems found in {n} spots checked across the whole card."
-        summ = ("Each spot, from the start of the card to the end, stored its test data correctly, so the card "
-                "does not appear to be a fake-capacity card. A quick test samples the card; run a full test "
+        head = f"No problems found in {n} spots checked across the whole drive."
+        summ = ("Each spot, from the start of the drive to the end, stored its test data correctly, so the drive "
+                "does not appear to be a fake-capacity drive. A quick test samples the drive; run a full test "
                 "to check every byte.")
     elif kind == "partial_pass":
         part = a["part_len"]
         head = f"No problems found, but only {gb(part)} of the {gb(reported)} device was tested."
-        summ = ("This drive letter covers only part of the card. The rest is another partition or unformatted "
-                "space that Windows can’t reach through it, so it was not tested, and a fake card could still "
-                "pass a test of this part. To test the whole card, back up its files, reformat it as a single "
+        summ = ("This drive letter covers only part of the device. The rest is another partition or unformatted "
+                "space that Windows can’t reach through it, so it was not tested, and a fake drive could still "
+                "pass a test of this part. To test the whole drive, back up its files, reformat it as a single "
                 "partition and test it again.")
     elif kind == "fake":
         dg = 1 if quick else 2
-        head = f"Not genuine. Only about {gb(a['usable'], dg)} of the {gb(reported)} the card reports actually stores data."
+        head = f"Not genuine. Only about {gb(a['usable'], dg)} of the {gb(reported)} the drive reports actually stores data."
         if a["wrap"]:
-            summ = (f"The card tells the computer it holds {gb(reported)}, but it really has about "
+            summ = (f"The drive tells the computer it holds {gb(reported)}, but it really has about "
                     f"{gb(a['usable'], dg)} of memory. Data saved beyond that point “wraps around” and silently "
                     "overwrites data stored earlier. This is the typical behaviour of a counterfeit "
-                    "“fake-capacity” card: a smaller card set up to report a much larger size.")
+                    "“fake-capacity” drive: a smaller one set up to report a much larger size.")
         else:
-            summ = (f"The card tells the computer it holds {gb(reported)}, but data saved beyond roughly "
+            summ = (f"The drive tells the computer it holds {gb(reported)}, but data saved beyond roughly "
                     f"{gb(a['usable'], dg)} is silently lost. This is the typical behaviour of a counterfeit "
-                    "“fake-capacity” card: a smaller card set up to report a much larger size.")
+                    "“fake-capacity” drive: a smaller one set up to report a much larger size.")
     elif kind == "not_saving":
-        head = "Faulty. The card is not saving new data."
+        head = "Faulty. The drive is not saving new data."
         if ignored:
             same = ("exactly the same content as before the test" if quick else
                     "the same content after two different writes, and it was neither")
-            summ = ("The card reported every write as successful, but reading the data back gave "
-                    f"{same}: the writes had no effect. This is how many memory cards behave after they "
+            summ = ("The drive reported every write as successful, but reading the data back gave "
+                    f"{same}: the writes had no effect. This is how many memory cards and USB drives behave after they "
                     "fail. They lock themselves read-only to protect the files already on them, without telling the "
                     "computer.")
         else:
-            summ = ("None of the test data written to the card was kept, not even at the start of the space tested. "
-                    "A fake-capacity card normally stores its first few gigabytes correctly, so this points to a card "
+            summ = ("None of the test data written to the drive was kept, not even at the start of the space tested. "
+                    "A fake-capacity drive normally stores its first few gigabytes correctly, so this points to a drive "
                     "that has failed and stopped saving data, often by locking itself read-only.")
     elif kind == "faulty":
         what = f"{r['bad_samples']} of {n} spots checked" if quick else f"{size(r['bad_bytes'])} of the {gb(tested)} tested"
         head = f"Faulty. {what} could not hold data reliably."
         if a.get("end_only"):
-            summ = ("The errors are only in the last few percent of the card. A capacity fake loses a much larger "
-                    "share, so this points to worn or faulty memory near the end of the card rather than a fake. "
+            summ = ("The errors are only in the last few percent of the drive. A capacity fake loses a much larger "
+                    "share, so this points to worn or faulty memory near the end of the drive rather than a fake. "
                     "Data stored there may be corrupted.")
         else:
-            summ = ("The errors are not in one block at the end of the card, so this does not look like a "
-                    "capacity fake. It points to failing or poor-quality memory. Data stored on this card may be "
+            summ = ("The errors are not in one block at the end of the drive, so this does not look like a "
+                    "capacity fake. It points to failing or poor-quality memory. Data stored on this drive may be "
                     "corrupted.")
     elif kind == "incomplete" and a.get("nothing_checked"):
         head = "The test stopped before any data was checked."
-        summ = "No conclusion can be drawn about the card yet. Run the test again and let it finish."
+        summ = "No conclusion can be drawn about the drive yet. Run the test again and let it finish."
         if r.get("fatal_error"):
             summ += f" Reason: {esc(r['fatal_error'])}"
     elif kind == "incomplete":
         head = "The test stopped before it finished."
         if a.get("fake_so_far") or a.get("bad_so_far"):
-            summ = ("Problems were already found in the part that was checked (details below), so the card "
+            summ = ("Problems were already found in the part that was checked (details below), so the drive "
                     "should not be trusted. Run the test again to completion for a full result.")
         else:
-            summ = ("No problems were found in the part that was checked, but the rest of the card was not "
+            summ = ("No problems were found in the part that was checked, but the rest of the drive was not "
                     "tested. Run the test again to completion for a reliable result.")
         if r.get("fatal_error"):
             summ += f" Reason: {esc(r['fatal_error'])}"
@@ -348,7 +349,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         works, works_k = f"0/{checked}", "Spots that saved the test data"
         fails, fails_k = f"{checked}", "Spots where the test data was lost"
     elif kind == "not_saving":
-        works, works_k = gb(0), "Test data the card kept"
+        works, works_k = gb(0), "Test data the drive kept"
         fails, fails_k = size(tested), "Test data written and lost (100%)"
     elif quick and kind in ("pass", "partial_pass"):
         works, works_k = f"{n}/{n}", "Spots that worked"
@@ -376,50 +377,50 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
 
     # ---------- what was tested
     planned = r.get("planned_bytes") or tested
-    existing_txt = (f"; {gb(a['existing'])} was already taken by files on the card, which were not touched or tested"
+    existing_txt = (f"; {gb(a['existing'])} was already taken by files on the drive, which were not touched or tested"
                     if a["has_existing"] else "")
     if kind == "not_saving" and ignored and not quick:
         covered = (f"a small test file was written twice with different data and read back each time. The test "
-                   f"then stopped early, because the card had kept neither and filling it would not change the "
-                   f"result (the card has {gb(planned)} of free space{existing_txt})")
+                   f"then stopped early, because the drive had kept neither and filling it would not change the "
+                   f"result (the drive has {gb(planned)} of free space{existing_txt})")
     elif kind == "incomplete":
         covered = f"{gb(tested)} was checked before the test stopped, out of {gb(planned)} planned"
     elif tested > 0.97 * (d.get("total") or 1):
-        covered = f"{gb(tested)} was written and checked, which is all of the card except a small amount kept free for its file system"
+        covered = f"{gb(tested)} was written and checked, which is all of the drive except a small amount kept free for its file system"
     else:
-        covered = (f"{gb(tested)} was written and checked (the card’s free space, out of {gb(d.get('total'))} in total"
+        covered = (f"{gb(tested)} was written and checked (the drive’s free space, out of {gb(d.get('total'))} in total"
                    f"{existing_txt})")
     if kind == "error":
-        what = ("check up to 256 evenly spaced spots across the whole card, saving and putting back the card’s "
+        what = ("check up to 256 evenly spaced spots across the whole drive, saving and putting back the drive’s "
                 "own data at each one" if quick else
-                "fill the card’s free space with test data and read every byte back")
+                "fill the drive’s free space with test data and read every byte back")
         tested_html = f"""
-  <p><b>Nothing was tested.</b> The test stopped before it checked any part of the card, for the reason
+  <p><b>Nothing was tested.</b> The test stopped before it checked any part of the drive, for the reason
   given above. It was going to {what}.</p>"""
     elif quick:
         tested_html = f"""
-  <p>The quick test checked {n} evenly spaced spots across the whole card, from the very start to the very
-  end. At each spot it first saved the card’s existing data, wrote 1 MB of test data, read it back to check it,
+  <p>The quick test checked {n} evenly spaced spots across the whole drive, from the very start to the very
+  end. At each spot it first saved the drive’s existing data, wrote 1 MB of test data, read it back to check it,
   and then put the original data back. Each 4 KB block of test data carried a unique marker recording exactly
   where it was written, so storage that does not really exist shows up immediately.</p>
   <ul>
-    {f"<li><b>Only part of the card covered:</b> this drive letter covers {gb(a['part_len'])} of the {gb(reported)} device; the spots are spread over that part.</li>" if a['partial'] else
-     f"<li><b>Whole card covered:</b> the spots are spread over the full {gb(d.get('partition_length') or d.get('total'))} the card reports, about one every {gb((d.get('partition_length') or d.get('total') or 0) / max(n, 1), 2)}.</li>"}
+    {f"<li><b>Only part of the drive covered:</b> this drive letter covers {gb(a['part_len'])} of the {gb(reported)} device; the spots are spread over that part.</li>" if a['partial'] else
+     f"<li><b>Whole drive covered:</b> the spots are spread over the full {gb(d.get('partition_length') or d.get('total'))} the drive reports, about one every {gb((d.get('partition_length') or d.get('total') or 0) / max(n, 1), 2)}.</li>"}
     <li><b>Wrap-around check:</b> addresses where data from higher up would reappear on a common type of fake were also read.</li>
-    <li><b>No shortcuts:</b> the card was accessed directly, bypassing the computer’s memory cache.</li>
+    <li><b>No shortcuts:</b> the drive was accessed directly, bypassing the computer’s memory cache.</li>
     <li><b>Duration:</b> {duration(r)}, including saving and restoring the original data.</li>
   </ul>"""
     else:
-        intro = ("The test first checks that the card saves data at all, then fills the card’s free space with test "
-                 "data and reads every byte back to check that the card stored it correctly." if ignored else
-                 "The test filled the card’s free space with test data, then read every byte back to check that the "
-                 "card had stored it correctly.")
+        intro = ("The test first checks that the drive saves data at all, then fills the drive’s free space with test "
+                 "data and reads every byte back to check that the drive stored it correctly." if ignored else
+                 "The test filled the drive’s free space with test data, then read every byte back to check that the "
+                 "drive had stored it correctly.")
         tested_html = f"""
   <p>{intro} Each 4 KB block of test data carried a unique marker recording exactly where it was
   written, which makes it possible to tell real storage from storage that only pretends to exist.</p>
   <ul>
     <li><b>Amount covered:</b> {covered}.</li>
-    <li><b>No shortcuts:</b> the computer’s memory cache was bypassed, so every read came from the card itself.</li>
+    <li><b>No shortcuts:</b> the computer’s memory cache was bypassed, so every read came from the drive itself.</li>
     <li><b>Duration:</b> {duration(r) if ignored else f"{minutes(r['write_seconds'])} to write the data and {minutes(r['read_seconds'])} to read it back and compare"}.</li>
   </ul>"""
 
@@ -441,39 +442,39 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         # Too close to the start label: drop the marker to a second line.
         low = left < (16 if a["has_existing"] else 10)
         pos_css = f"left:{left:.1f}%" + (";top:4mm" if low else "")
-        text = (f"≈ {gb(a['usable'], 2)} from the start of the card" if a["has_existing"] else f"≈ {gb(a['usable'], 2)}")
+        text = (f"≈ {gb(a['usable'], 2)} from the start of the drive" if a["has_existing"] else f"≈ {gb(a['usable'], 2)}")
         marker = f'<span style="{pos_css}">↑ real storage ends here ({text})</span>'
         axis_h = "8mm" if low else ""
     map_span = gb(span_bytes)
     if a["has_existing"]:
-        map_intro = (f"The map shows the card’s free space, divided into 64 equal sections. It comes after the "
+        map_intro = (f"The map shows the drive’s free space, divided into 64 equal sections. It comes after the "
                      f"{gb(a['existing'])} used by existing files, which is not shown")
         axis_start = "Start of free space"
     else:
-        map_intro = ("The map shows the card from start to end"
+        map_intro = ("The map shows the drive from start to end"
                      + (" (each square stands for a group of the spots checked)" if quick else ", divided into 64 equal sections"))
-        axis_start = "Start of card"
+        axis_start = "Start of drive"
     map_html = f"""
   <p>{map_intro}.</p>
   <div class="cells">{cells_html}</div>
   <div class="axis"{f' style="height:{axis_h}"' if axis_h else ''}><span style="left:0">{axis_start}</span>{marker}<span style="right:0">End ({map_span}{' of free space' if a['has_existing'] else ''})</span></div>
   <div class="legend">{''.join(legend)}</div>"""
     if kind == "error":
-        map_html = "\n  <p>Nothing, because the test did not get as far as checking the card.</p>"
+        map_html = "\n  <p>Nothing, because the test did not get as far as checking the drive.</p>"
 
     # ---------- findings bullets
     f = []
     if kind in ("pass", "partial_pass"):
         f.append(f"<b>Everything checked out.</b> {'All ' + str(n) + ' spots' if quick else 'Every block'} read back exactly as written.")
-        f.append("<b>No errors were reported</b> by the card while writing or reading.")
+        f.append("<b>No errors were reported</b> by the drive while writing or reading.")
     elif kind == "fake" and a["wrap"]:
-        f.append(f"<b>The card has about {gb(a['usable'])} of real memory.</b> Test data written beyond that point "
+        f.append(f"<b>The drive has about {gb(a['usable'])} of real memory.</b> Test data written beyond that point "
                  "reappeared at lower addresses (“wrap-around”), overwriting what was stored there.")
         if quick:
             f.append(f"<b>Spots above {gb(a['usable'], 1)} only appeared to work</b>, because each one silently "
                      "overwrote real storage lower down. They are shown as failed.")
         else:
-            f.append("<b>Most of the test data was overwritten</b>, including data written near the start of the card, "
+            f.append("<b>Most of the test data was overwritten</b>, including data written near the start of the drive, "
                      "because data written later landed on top of it. That is why the start of the map is red even "
                      "though the real memory is there.")
     elif kind == "not_saving":
@@ -481,25 +482,25 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
             f.append(f"<b>None of the {checked} spots kept the test data.</b>")
             if ignored:
                 f.append("<b>Same content before and after.</b> At every spot, after test data was written over it, the "
-                         "card still returned exactly the data that was there before the test.")
+                         "drive still returned exactly the data that was there before the test.")
         elif ignored:
             f.append("<b>Writes had no effect.</b> A test file was written twice with different data. Both times the "
-                     "card read back the same content, and it was neither set of test data.")
+                     "drive read back the same content, and it was neither set of test data.")
         else:
             f.append(f"<b>Nothing written was kept.</b> All {gb(tested)} of test data failed, starting at the very "
                      "first block, with no working area at the start.")
         if a["could_be_full_fake"]:
             f.append(f"<b>One other possibility:</b> existing files already take up {gb(a['existing'])}. On a fake "
-                     "card whose real memory is already full of those files, the free space would fail the same way. "
-                     "Emptying the card and testing again would tell the two apart.")
+                     "drive whose real memory is already full of those files, the free space would fail the same way. "
+                     "Emptying the drive and testing again would tell the two apart.")
     elif kind == "fake" and not quick and a["has_existing"]:
         f.append(f"<b>Existing files take up the first {gb(a['existing'])} or so</b> and were not tested. The test "
                  f"data stored correctly for the next {gb(r['first_bad_offset'])}, so real storage ends at about "
-                 f"{gb(a['usable'], 1)} from the start of the card.")
+                 f"{gb(a['usable'], 1)} from the start of the drive.")
     elif kind == "fake" and not quick:
         f.append(f"<b>The first {gb(a['usable'])} works.</b> Every block in this area read back exactly as written.")
         f.append(f"<b>Beyond that, {gb(r['bad_bytes'])} failed.</b> "
-                 + ("The card returned content that did not contain the test data." if r["garbage_sectors"] >= r["aliased_sectors"]
+                 + ("The drive returned content that did not contain the test data." if r["garbage_sectors"] >= r["aliased_sectors"]
                     else "Data written there reappeared in other places, overwriting earlier data (“wrap-around”)."))
     elif kind == "fake":
         lo, hi = a["usable_range"]
@@ -509,29 +510,29 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         f.append(f"<b>Real storage ends between {gb(lo)} and {gb(hi)}.</b> Every spot below that worked, and "
                  f"{share} spots above it failed.")
         if r["aliased_sectors"] > r["garbage_sectors"]:
-            f.append("<b>Data “wraps around”:</b> test data written high up on the card reappeared lower down, "
+            f.append("<b>Data “wraps around”:</b> test data written high up on the drive reappeared lower down, "
                      "overwriting what was there.")
         else:
             f.append("<b>Data is thrown away:</b> spots above the limit returned content that did not contain the test data.")
     elif kind == "faulty":
-        where = ("only in the last few percent of the card" if a.get("end_only") else
-                 "spread across the card rather than in one block at the end")
+        where = ("only in the last few percent of the drive" if a.get("end_only") else
+                 "spread across the drive rather than in one block at the end")
         f.append(f"<b>Errors were found in {'%d of %d spots' % (r['bad_samples'], n) if quick else size(r['bad_bytes']) + ' of data'}</b>, {where}.")
     if r["write_errors"] or r["read_errors"]:
-        f.append(f"<b>The card reported {r['write_errors']} write error(s) and {r['read_errors']} read error(s).</b>")
+        f.append(f"<b>The drive reported {r['write_errors']} write error(s) and {r['read_errors']} read error(s).</b>")
     elif kind in ("fake", "faulty", "not_saving"):
-        f.append("<b>The card gave no warning.</b> Every write was reported as successful, so a camera, phone or "
+        f.append("<b>The drive gave no warning.</b> Every write was reported as successful, so a camera, phone or "
                  "computer would have no way of knowing data was being lost.")
     if kind == "fake" and not quick and not a["wrap"]:
-        f.append("<b>Earlier data survived.</b> The working area stayed intact after the rest of the card was filled."
+        f.append("<b>Earlier data survived.</b> The working area stayed intact after the rest of the drive was filled."
                  if r["aliased_sectors"] == 0 else
-                 "<b>Earlier data was overwritten</b> as the card filled up.")
+                 "<b>Earlier data was overwritten</b> as the drive filled up.")
     if a["partial"] and kind != "partial_pass":
-        f.append(f"<b>Only part of the card was tested:</b> this drive letter covers {gb(a['part_len'])} of the "
+        f.append(f"<b>Only part of the drive was tested:</b> this drive letter covers {gb(a['part_len'])} of the "
                  f"{gb(reported)} device.")
     if r.get("disconnected"):
-        f.append("<b>The card was disconnected</b> (or the reader stopped responding) during the test, so the "
-                 "rest of the card was not checked. This is not counted against the card.")
+        f.append("<b>The drive was disconnected</b> (or the reader stopped responding) during the test, so the "
+                 "rest of the drive was not checked. This is not counted against the drive.")
     if quick and r.get("unreadable_samples"):
         f.append(f"<b>{r['unreadable_samples']} spot(s) could not be read at all</b>, so no test data was written there.")
     for note in r.get("notes", [])[:6]:
@@ -544,77 +545,77 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     # ---------- what it means / next steps
     if kind == "fake":
         means = f"""
-  <p>The card is not what it claims to be: a genuine card stores data across its full reported capacity, and
+  <p>The drive is not what it claims to be: a genuine drive stores data across its full reported capacity, and
   this one stores only about {a['usable'] / reported * 100 if reported else 0:.0f}% of it.</p>
   <ul>
-    {'<li><b>A suspiciously round size.</b> The card reports exactly ' + f"{reported:,}" + f' bytes ({reported // 2**20:,} MiB), a round figure typical of tampered cards. Genuine cards usually report slightly less than their label.</li>' if a['round_size'] else ''}
-    <li><b>Real storage of about {gb(a['usable'], 0)}.</b> This matches a common, inexpensive card size of the kind used in counterfeits.</li>
-    <li><b>Silent data loss.</b> A failing genuine card normally reports errors or becomes read-only. This card accepts data and quietly loses it, which is how fake-capacity cards behave.</li>
+    {'<li><b>A suspiciously round size.</b> The drive reports exactly ' + f"{reported:,}" + f' bytes ({reported // 2**20:,} MiB), a round figure typical of tampered drives. Genuine drives usually report slightly less than their label.</li>' if a['round_size'] else ''}
+    <li><b>Real storage of about {gb(a['usable'], 0)}.</b> This matches a common, inexpensive memory size of the kind used in counterfeits.</li>
+    <li><b>Silent data loss.</b> A failing genuine drive normally reports errors or becomes read-only. This drive accepts data and quietly loses it, which is how fake-capacity cards and USB drives behave.</li>
   </ul>
-  <div class="callout"><b>The practical risk:</b> the card will seem to work normally until about {gb(a['usable'], 0)}
+  <div class="callout"><b>The practical risk:</b> the drive will seem to work normally until about {gb(a['usable'], 0)}
   has been stored. After that, new photos, videos or files will appear to save but will be corrupted or empty when
-  opened, and the card’s record of its files can be damaged, putting earlier files at risk too.</div>"""
-        steps = ["<b>Stop using the card for anything you want to keep.</b>",
+  opened, and the drive’s record of its files can be damaged, putting earlier files at risk too.</div>"""
+        steps = ["<b>Stop using the drive for anything you want to keep.</b>",
                  "<b>Ask the seller for a refund</b> and report the listing as counterfeit. Keep this report, the packaging and proof of purchase as evidence.",
-                 (f"<b>Optionally, contact {esc(brand.split()[0])}’s customer support</b> with photos of the card and packaging; they can confirm whether it is genuine." if brand else
-                  "<b>Optionally, contact the brand’s customer support</b> with photos of the card and packaging; they can confirm whether it is genuine."),
-                 "<b>Buy replacements from authorised retailers</b>, be wary of prices far below the usual market price, and test new cards before trusting them."]
-        aside = "The card could be reformatted to use only its real capacity, but memory used in counterfeit cards is often low quality, so this is not recommended for anything important."
+                 (f"<b>Optionally, contact {esc(brand.split()[0])}’s customer support</b> with photos of the drive and packaging; they can confirm whether it is genuine." if brand else
+                  "<b>Optionally, contact the brand’s customer support</b> with photos of the drive and packaging; they can confirm whether it is genuine."),
+                 "<b>Buy replacements from authorised retailers</b>, be wary of prices far below the usual market price, and test new cards and USB drives before trusting them."]
+        aside = "The drive could be reformatted to use only its real capacity, but memory used in counterfeits is often low quality, so this is not recommended for anything important."
     elif kind == "not_saving":
         means = """
-  <p>The card has most likely reached the end of its life or developed a fault. Many cards respond to this by
-  becoming permanently read-only: files already on the card can still be read, but nothing new is saved. Deleting
-  files or formatting the card appears to work, but changes nothing: the files are back the next time the card is
+  <p>The drive has most likely reached the end of its life or developed a fault. Many cards and USB drives respond to this by
+  becoming permanently read-only: files already on the drive can still be read, but nothing new is saved. Deleting
+  files or formatting the drive appears to work, but changes nothing: the files are back the next time the drive is
   inserted.</p>
-  <div class="callout"><b>The practical risk:</b> anything saved to this card, such as new photos, videos or files,
+  <div class="callout"><b>The practical risk:</b> anything saved to this drive, such as new photos, videos or files,
   is lost, even though the camera, phone or computer shows it as saved. The files already on it can usually still
   be copied off.</div>"""
-        steps = ["<b>Copy the files you need off the card now</b>, while they can still be read, and check the copies open.",
-                 "<b>Stop using the card.</b> Formatting or repair tools can’t make it save data again.",
+        steps = ["<b>Copy the files you need off the drive now</b>, while they can still be read, and check the copies open.",
+                 "<b>Stop using the drive.</b> Formatting or repair tools can’t make it save data again.",
                  "<b>If it is under warranty, contact the seller or manufacturer</b> for a replacement, with this report as evidence."]
-        aside = ("To confirm it yourself: delete a file from the card, safely remove the card and insert it again. If the "
-                 "file is back, the card is read-only.")
+        aside = ("To confirm it yourself: delete a file from the drive, safely remove the drive and insert it again. If the "
+                 "file is back, the drive is read-only.")
     elif kind == "faulty":
         means = """
-  <p>The card’s capacity looks real, but parts of its memory do not store data reliably. This usually means
+  <p>The drive’s capacity looks real, but parts of its memory do not store data reliably. This usually means
   the memory is wearing out, was damaged, or is of poor quality.</p>
-  <div class="callout"><b>The practical risk:</b> files stored on this card may be silently corrupted. Problems
+  <div class="callout"><b>The practical risk:</b> files stored on this drive may be silently corrupted. Problems
   like this often get worse over time.</div>"""
-        steps = ["<b>Copy anything important off the card</b> and check the copies open correctly.",
-                 "<b>Stop using the card for anything you want to keep.</b>",
+        steps = ["<b>Copy anything important off the drive</b> and check the copies open correctly.",
+                 "<b>Stop using the drive for anything you want to keep.</b>",
                  "<b>If it is under warranty, contact the seller or manufacturer</b> for a replacement, with this report as evidence."]
-        aside = "A card that has failed once is likely to fail again, even after reformatting."
+        aside = "A drive that has failed once is likely to fail again, even after reformatting."
     elif kind == "partial_pass":
         means = f"""
-  <p>The part of the card that was tested ({gb(a['part_len'])}) works correctly. The remaining
+  <p>The part of the drive that was tested ({gb(a['part_len'])}) works correctly. The remaining
   {gb(reported - (a['part_len'] or 0))} could not be reached through this drive letter, so this result can’t rule
-  out a fake card: on a fake, the missing storage is usually at the end of the card.</p>
-  <div class="callout"><b>Why this happens:</b> cards used in a Raspberry Pi, camera or other device are often
-  split into several partitions, and Windows only gives a drive letter to the ones it can read. A card that was
+  out a fake drive: on a fake, the missing storage is usually at the end of the drive.</p>
+  <div class="callout"><b>Why this happens:</b> memory cards used in a Raspberry Pi, camera or other device are often
+  split into several partitions, and Windows only gives a drive letter to the ones it can read. A drive that was
   reformatted to its real size after being found to be fake looks the same.</div>"""
-        steps = ["<b>Back up anything important</b> from the card, including the parts Windows can’t read, using the device it came from.",
-                 "<b>Reformat the card as a single partition</b>, for example with Windows Disk Management or the SD Association’s SD Card Formatter.",
-                 "<b>Run the test again</b> to check the whole card."]
+        steps = ["<b>Back up anything important</b> from the drive, including the parts Windows can’t read, using the device it came from.",
+                 "<b>Reformat the drive as a single partition</b>, for example with Windows Disk Management or the SD Association’s SD Card Formatter.",
+                 "<b>Run the test again</b> to check the whole drive."]
         aside = ""
     elif kind == "pass":
         means = f"""
-  <p>{'The card stores data across all of the space tested.' if not quick else 'The card behaves like a genuine card: storage exists right up to the end of its reported capacity.'}
-  It shows none of the signs of a fake-capacity card, and no faulty memory was detected{' in the spots checked' if quick else ''}.</p>
-  <div class="callout"><b>Keep in mind:</b> a pass shows the card works today. All flash memory wears out
+  <p>{'The drive stores data across all of the space tested.' if not quick else 'The drive behaves like a genuine drive: storage exists right up to the end of its reported capacity.'}
+  It shows none of the signs of a fake-capacity drive, and no faulty memory was detected{' in the spots checked' if quick else ''}.</p>
+  <div class="callout"><b>Keep in mind:</b> a pass shows the drive works today. All flash memory wears out
   eventually, so keep backups of anything important.</div>"""
-        steps = (["<b>The card can be used normally.</b>",
+        steps = (["<b>The drive can be used normally.</b>",
                   "<b>For complete certainty, run a full test</b>, which checks every byte (it takes much longer)."] if quick else
-                 ["<b>The card can be used normally.</b>", "<b>Keep backups</b> of important photos and files, as with any storage."])
+                 ["<b>The drive can be used normally.</b>", "<b>Keep backups</b> of important photos and files, as with any storage."])
         aside = ""
     elif kind == "incomplete":
-        means = """<p>Because the test did not finish, this report only describes the part of the card that was checked.</p>"""
-        steps = ["<b>Run the test again</b> and let it finish, keeping the card connected and the computer awake."]
+        means = """<p>Because the test did not finish, this report only describes the part of the drive that was checked.</p>"""
+        steps = ["<b>Run the test again</b> and let it finish, keeping the drive connected and the computer awake."]
         if r.get("disconnected"):
-            steps.append("<b>If the card keeps disconnecting</b>, try another USB port or card reader. A card that "
-                         "drops out on its own can also be a sign of a faulty or fake card.")
+            steps.append("<b>If the drive keeps disconnecting</b>, try another USB port or card reader. A drive that "
+                         "drops out on its own can also be a sign of a faulty or fake drive.")
         aside = ""
     else:
-        means = "<p>No conclusion can be drawn about the card, because the test could not run.</p>"
+        means = "<p>No conclusion can be drawn about the drive, because the test could not run.</p>"
         if r.get("error_kind") == "blocked":
             steps = ["<b>Use the full test instead.</b> It writes ordinary files, so security software doesn’t "
                      "stop it, and you don’t need to change any settings.",
@@ -624,22 +625,22 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         elif r.get("error_kind") == "policy":
             steps = ["<b>Ask whoever manages this computer</b> (for example your workplace or school IT team) "
                      "whether writing to memory cards and USB drives can be allowed.",
-                     "<b>Or test the card on another computer</b>, such as a home PC."]
+                     "<b>Or test the drive on another computer</b>, such as a home PC."]
         elif r.get("error_kind") == "pc_full":
             steps = ["<b>Free up some space on this PC</b> (for example empty the Recycle Bin, or delete large "
                      "downloads you no longer need), then run the quick test again.",
                      "<b>Or use the full test</b>, which doesn't need any space on the PC."]
         elif r.get("error_kind") == "in_use":
-            steps = ["<b>Close everything using the card</b>: File Explorer windows, photo programs and open "
+            steps = ["<b>Close everything using the drive</b>: File Explorer windows, photo programs and open "
                      "documents. Then start the test again."]
         else:
-            steps = ["<b>Check the card is inserted properly</b> and not write-protected, then try again.",
+            steps = ["<b>Check the drive is inserted properly</b> and not write-protected, then try again.",
                      "<b>If it keeps happening</b>, try another USB port or card reader, or the other type of test."]
         aside = ""
     if r.get("backup_kept"):
         aside = ""
-        restore = ("<b>Don’t use, delete files from or reformat the card yet.</b> Some of its original data is still "
-                   "saved on this PC. Keep the card, open the app and choose <i>Yes</i> when it offers to put the "
+        restore = ("<b>Don’t use, delete files from or reformat the drive yet.</b> Some of its original data is still "
+                   "saved on this PC. Keep the drive, open the app and choose <i>Yes</i> when it offers to put the "
                    "data back.")
         if r.get("error_kind") == "blocked":
             steps = [restore,
@@ -647,11 +648,11 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                      "from the official release page, allow it in your security software for now (see <i>My security "
                      f"software warns about the app</i> in the instructions at {HOME_URL}), put the data back, then "
                      "remove the permission.",
-                     "<b>After that, test the card with the full test</b>, which security software doesn’t stop."]
+                     "<b>After that, test the drive with the full test</b>, which security software doesn’t stop."]
         else:
             steps = [restore] + [x for x in steps if "can be used normally" not in x]
-        summ += (" <b>Important: some of the card’s original data has not been put back yet. Don’t use or "
-                 "reformat the card until it has; see the next steps.</b>")
+        summ += (" <b>Important: some of the drive’s original data has not been put back yet. Don’t use or "
+                 "reformat the drive until it has; see the next steps.</b>")
         if vclass == "v-good":
             vclass = "v-warn"
     steps_html = "".join(f"<li>{s}</li>" for s in steps)
@@ -675,24 +676,24 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     tbl = lambda rows: "".join(f"<tr><th>{k}</th><td>{v}</td></tr>" for k, v in rows)
 
     if quick:
-        method = ("The quick test uses the same general approach as other card-checking tools: it samples spots "
-                  "spread over the whole card. The card was locked for "
+        method = ("The quick test uses the same general approach as other tools for checking cards and USB drives: it samples spots "
+                  "spread over the whole drive. The drive was locked for "
                   "exclusive use (no administrator rights needed), one spot was written back unchanged to check writes are "
                   "allowed, the original data at each spot was saved to the computer, test data stamped with a unique "
                   "run identifier and its position was written to every spot, then all spots were read back directly (no cache) and "
-                  "compared byte for byte, and against the saved original data to spot writes the card ignored. Finally "
-                  "the original data was restored, highest spots first, and each spot read back to confirm it. Because it samples the card, a quick test can miss "
+                  "compared byte for byte, and against the saved original data to spot writes the drive ignored. Finally "
+                  "the original data was restored, highest spots first, and each spot read back to confirm it. Because it samples the drive, a quick test can miss "
                   "small faulty areas between spots; the full test checks everything.")
     else:
-        method = ("The full test uses the same general approach as other card-checking tools: it writes test data to "
+        method = ("The full test uses the same general approach as other tools for checking cards and USB drives: it writes test data to "
                   "all free space and reads it all back. It first writes a small test file "
-                  "twice, with different data, to check the card saves anything at all. Every 4 KB block of test data was "
-                  "stamped with a unique test-run identifier and its position, written to files filling the card’s free space, then "
+                  "twice, with different data, to check the drive saves anything at all. Every 4 KB block of test data was "
+                  "stamped with a unique test-run identifier and its position, written to files filling the drive’s free space, then "
                   "read back with the system cache disabled and compared byte for byte. A failed block carrying another block’s stamp "
                   "means data is being overwritten; one with no valid stamp means it was never stored. Speeds may be limited by the "
-                  "card reader, so they are not used as evidence. Existing files on the card are not touched.")
+                  "card reader, so they are not used as evidence. Existing files on the drive are not touched.")
     if kind == "error":
-        method = ("This describes how the test normally works; this time it stopped before checking the card. "
+        method = ("This describes how the test normally works; this time it stopped before checking the drive. "
                   + method)
     method += f" Report produced by {APP_NAME} {__version__}."
 
@@ -701,19 +702,19 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
 
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>Storage Card Test Report</title><style>{CSS}</style></head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>Drive Test Report</title><style>{CSS}</style></head>
 <body>
 <section class="page">
   <header class="top">
-    <p class="eyebrow">Storage card test</p>
-    <h1>Storage Card Test Report</h1>
-    <div class="meta">Card: <b>{card}</b>{esc(claim_txt)} &nbsp;·&nbsp; Tested <b>{date_s}</b> &nbsp;·&nbsp; {'Quick test (sampled)' if quick else 'Full write and read-back test'}</div>
+    <p class="eyebrow">SD card and USB drive test</p>
+    <h1>Drive Test Report</h1>
+    <div class="meta">Drive: <b>{card}</b>{esc(claim_txt)} &nbsp;·&nbsp; Tested <b>{date_s}</b> &nbsp;·&nbsp; {'Quick test (sampled)' if quick else 'Full write and read-back test'}</div>
   </header>
   <div class="verdict {vclass}"><div class="label">Verdict: {esc(verdict_label)}</div>
     <div class="head">{head}</div><p>{summ}</p></div>
   <div class="stats">
     <div class="stat"><div class="v">{claimed_s if claimed_gb else '—'}</div><div class="k">Capacity on the label</div></div>
-    <div class="stat"><div class="v">{gb(reported)}</div><div class="k">Capacity the card reports to the computer</div></div>
+    <div class="stat"><div class="v">{gb(reported)}</div><div class="k">Capacity the drive reports to the computer</div></div>
     <div class="stat {good_cls}"><div class="v">{works}</div><div class="k">{works_k}</div></div>
     <div class="stat {bad_cls}"><div class="v">{fails}</div><div class="k">{fails_k}</div></div>
   </div>
@@ -749,11 +750,23 @@ def find_edge() -> str | None:
 def html_to_pdf(html_path: str, pdf_path: str) -> bool:
     """Print with Edge. Edge sometimes quits without printing (e.g. while security software or Windows is busy
     with the card just tested), so wait and try again, up to three times in all."""
+    _remove_old_profiles()
     for wait in (0, 3, 10):
         time.sleep(wait)
         if _edge_print(html_path, pdf_path):
             return True
     return False
+
+
+def _remove_old_profiles() -> None:
+    """Edge profiles left behind by earlier runs (Edge was still using them when the app tidied up)."""
+    for p in glob.glob(os.path.join(tempfile.gettempdir(), "fmt-edge-*")):
+        try:
+            if os.path.isdir(p) and not os.path.islink(p) and not os.path.isjunction(p) \
+                    and time.time() - os.path.getmtime(p) > 86400:
+                shutil.rmtree(p, ignore_errors=True)
+        except OSError:
+            pass
 
 
 def _edge_print(html_path: str, pdf_path: str) -> bool:
@@ -771,6 +784,7 @@ def _edge_print(html_path: str, pdf_path: str) -> bool:
     proc = None
     t0 = time.time()
     outcome = "not started"
+    ok = False
     log = _edge_log_open()
     try:
         proc = subprocess.Popen([edge, "--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
@@ -778,7 +792,14 @@ def _edge_print(html_path: str, pdf_path: str) -> bool:
                                  f"--print-to-pdf={pdf_path}", uri],
                                 stdin=subprocess.DEVNULL, stdout=log or subprocess.DEVNULL,
                                 stderr=log or subprocess.DEVNULL, cwd=profile, creationflags=0x08000000)
-        outcome = f"exit code {proc.wait(timeout=90)}"
+        code = proc.wait(timeout=EDGE_TIMEOUT)
+        outcome = f"exit code {code}"
+        # On some PCs msedge.exe hands the job to another Edge process and exits at once, so the PDF only
+        # appears later. Wait for it (and leave the profile alone until then: Edge is still using it).
+        exited = time.time() - t0
+        ok = _wait_for_pdf(pdf_path, min(t0 + EDGE_TIMEOUT, time.time() + EDGE_AFTER_EXIT))
+        if ok and time.time() - t0 > exited + 1:
+            outcome = f"exit code {code} after {exited:.1f} s, PDF finished later"
     except OSError as e:
         outcome = f"could not start Edge ({winio.describe(e)})"
     except subprocess.TimeoutExpired:
@@ -794,7 +815,6 @@ def _edge_print(html_path: str, pdf_path: str) -> bool:
             if not os.path.exists(profile):
                 break
             time.sleep(0.5)
-        ok = outcome != "timed out" and os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 1000
         if log:
             log.write(f"--- {datetime.now():%Y-%m-%d %H:%M:%S}: {outcome} after {time.time() - t0:.1f} s, "
                       f"{'PDF made' if ok else 'no PDF'}\n".encode())
@@ -803,6 +823,36 @@ def _edge_print(html_path: str, pdf_path: str) -> bool:
 
 
 EDGE_LOG = "edge-print.log"
+EDGE_TIMEOUT = 90                      # seconds for one print attempt, including waiting for the PDF
+EDGE_AFTER_EXIT = 20                   # how long the PDF may take to appear once msedge.exe has exited
+
+
+def _pdf_complete(path: str) -> int | None:
+    """The PDF's size if it is all there (starts with the PDF header and ends with its end marker)."""
+    try:
+        size = os.path.getsize(path)
+        if size < 1000:
+            return None
+        with open(path, "rb") as f:
+            head = f.read(5)
+            f.seek(max(0, size - 1024))
+            tail = f.read()
+        return size if head == b"%PDF-" and b"%%EOF" in tail else None
+    except OSError:
+        return None
+
+
+def _wait_for_pdf(path: str, deadline: float) -> bool:
+    """True once the PDF is complete and has stopped changing, or False at the deadline."""
+    last = None
+    while True:
+        size = _pdf_complete(path)
+        if size is not None and size == last:
+            return True
+        last = size
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.25)
 
 
 def _edge_log_open():
@@ -856,7 +906,7 @@ def save_report(result: dict, brand: str = "", claimed_gb: float | None = None,
         datetime.now().strftime("%Y-%m-%d %H%M")
     kind = "quick test" if result["mode"] == "quick" else "full test"
     brand = winio.clean_text(brand).strip()
-    name = re.sub(r'[<>:"/\\|?*]+', "", f"{stamp} {brand or 'Card'} ({kind}) - {a['label']}").strip()[:120]
+    name = re.sub(r'[<>:"/\\|?*]+', "", f"{stamp} {brand or 'Drive'} ({kind}) - {a['label']}").strip()[:120]
     name = name.rstrip(". ")                       # Windows drops these from the end of file names
     raw_dir = os.path.join(folder, "Raw data")
     os.makedirs(raw_dir, exist_ok=True)
