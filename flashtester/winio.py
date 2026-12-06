@@ -6,6 +6,7 @@ import ctypes
 import ctypes.wintypes as wt
 import os
 import struct
+import unicodedata
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -69,6 +70,12 @@ class WinIOError(OSError):
         return self.strerror or super().__str__()
 
 
+def clean_text(s: str) -> str:
+    """Text from a card or typed by the user, safe to show: control and invisible formatting characters
+    (which could make text display reversed or hidden) are dropped."""
+    return "".join(ch for ch in str(s) if unicodedata.category(ch) not in ("Cc", "Cf"))
+
+
 def describe(e: BaseException) -> str:
     """An error as plain text for people: no Python labels such as "[Errno 5]" or "[WinError 5]"."""
     if isinstance(e, WinIOError):
@@ -76,7 +83,7 @@ def describe(e: BaseException) -> str:
     if isinstance(e, OSError) and e.strerror:
         text = e.strerror.rstrip(".")
         if e.filename:
-            text += f": {e.filename}"
+            text += f": {clean_text(e.filename)}"
         code = getattr(e, "winerror", None)
         return text + (f" (Windows error {code})" if code else "")
     return str(e)
@@ -271,27 +278,16 @@ def get_drive_info(letter: str) -> DriveInfo | None:
         return None   # no media inserted / unreadable
     total, free = ctypes.c_ulonglong(), ctypes.c_ulonglong()
     k32.GetDiskFreeSpaceExW(root, None, ctypes.byref(total), ctypes.byref(free))
-    info = DriveInfo(letter=letter, label=label.value, filesystem=fs.value, total=total.value, free=free.value,
-                     volume_serial=vser.value)
+    info = DriveInfo(letter=letter, label=clean_text(label.value), filesystem=clean_text(fs.value),
+                     total=total.value, free=free.value, volume_serial=vser.value)
     try:
-        info.entries = sorted(e for e in os.listdir(root) if e.lower() != "system volume information")
+        info.entries = sorted(clean_text(e) for e in os.listdir(root) if e.lower() != "system volume information")
     except OSError:
         pass
 
     vol = _query_handle(f"\\\\.\\{letter}:")
     if vol:
-        try:
-            raw = vol.ioctl(IOCTL_STORAGE_QUERY_PROPERTY, 1024, struct.pack("<II4x", 0, 0))
-            _, _, _, _, _, _, ven, prod, _, ser, bus, _ = struct.unpack_from("<IIBBBBIIIIII", raw)
-
-            def s(off):
-                if not off or off >= len(raw):
-                    return ""
-                return raw[off:raw.index(b"\0", off)].decode("ascii", "replace").strip()
-            info.vendor, info.product, info.serial = s(ven).rstrip("-"), s(prod), s(ser)
-            info.bus = BUS_TYPES.get(bus, "")
-        except (WinIOError, ValueError, struct.error):
-            pass
+        info.vendor, info.product, info.serial, info.bus = device_ids(vol)
         try:
             raw = vol.ioctl(IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, 64)
             n, = struct.unpack_from("<I", raw)
@@ -316,6 +312,43 @@ def get_drive_info(letter: str) -> DriveInfo | None:
                 pass
             disk.close()
     return info
+
+
+def device_ids(h: Handle) -> tuple[str, str, str, str]:
+    """(vendor, product, serial, bus) of the device behind an open volume or disk handle; blanks if unknown."""
+    try:
+        raw = h.ioctl(IOCTL_STORAGE_QUERY_PROPERTY, 1024, struct.pack("<II4x", 0, 0))
+        _, _, _, _, _, _, ven, prod, _, ser, bus, _ = struct.unpack_from("<IIBBBBIIIIII", raw)
+    except (WinIOError, struct.error):
+        return "", "", "", ""
+
+    def s(off):
+        if not off or off >= len(raw):
+            return ""
+        end = raw.find(b"\0", off)
+        return clean_text(raw[off:end if end >= 0 else len(raw)].decode("ascii", "replace")).strip()
+    return s(ven).rstrip("-"), s(prod), s(ser), BUS_TYPES.get(bus, "")
+
+
+def removable_writes_denied() -> bool:
+    """True if Windows is set (by Group Policy or the registry) not to allow writing to removable drives."""
+    import winreg
+    checks = [(r"SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices", "Deny_All"),
+              (r"SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices"
+               r"\{53f5630d-b6bf-11d0-94f2-00a0c91efb8b}", "Deny_Write")]
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for key, value in checks:
+            try:
+                with winreg.OpenKey(hive, key) as k:
+                    if winreg.QueryValueEx(k, value)[0] == 1:
+                        return True
+            except OSError:
+                pass
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\StorageDevicePolicies") as k:
+            return winreg.QueryValueEx(k, "WriteProtect")[0] == 1
+    except OSError:
+        return False
 
 
 def device_present(letter: str) -> bool:

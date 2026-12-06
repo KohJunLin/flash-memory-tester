@@ -67,8 +67,18 @@ def duration(r: dict) -> str:
 
 
 # ----------------------------------------------------------------- verdict
+def _normalise(r: dict) -> dict:
+    """A run that didn't finish, wasn't stopped and didn't lose the card ended in an error, even if the
+    error had no message: it must never read as a clean pass."""
+    if not r.get("fatal_error") and not r.get("completed", True) and not r.get("cancelled") \
+            and not r.get("disconnected"):
+        r = dict(r, fatal_error="The test stopped because of an unexpected error.")
+    return r
+
+
 def analyse(r: dict, claimed_gb: float | None) -> dict:
     """Work out the verdict and the headline numbers from a result dict."""
+    r = _normalise(r)
     d = r["drive"]
     reported = d.get("disk_size") or d.get("total") or 0
     part_len = d.get("partition_length")
@@ -111,7 +121,9 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
         idx = next((i for i, c in enumerate(cells) if c in ("bad", "partial")), None)
         if idx is not None:
             after = [c for c in cells[idx:] if c != "untested"]
-            fake = r["bad_samples"] >= 2 and sum(c != "good" for c in after) >= 0.9 * len(after) and idx > 0
+            # Fakes lose a large share of the card. Only the last few spots failing is wear or a fault.
+            fake = r["bad_samples"] >= 2 and sum(c != "good" for c in after) >= 0.9 * len(after) and idx > 0 \
+                and idx < 0.97 * len(cells)
             a["first_bad_index"] = idx
     if a["wrap"]:
         # Wrap-around measures the real capacity directly, wherever the first error appeared.
@@ -234,6 +246,8 @@ footer { position:absolute; left:18mm; right:18mm; bottom:9mm; display:flex; jus
 
 
 def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str:
+    r = _normalise(r)
+    brand = winio.clean_text(brand)
     a = analyse(r, claimed_gb)
     d = r["drive"]
     quick = r["mode"] == "quick"
@@ -596,6 +610,10 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                      "<b>If you want the quick test anyway</b>, follow <i>My security software warns about the "
                      "app</i> in the README: allow only the official download, kept in a protected folder such "
                      "as Program Files, and remove the permission again after testing."]
+        elif r.get("error_kind") == "policy":
+            steps = ["<b>Ask whoever manages this computer</b> (for example your workplace or school IT team) "
+                     "whether writing to memory cards and USB drives can be allowed.",
+                     "<b>Or test the card on another computer</b>, such as a home PC."]
         elif r.get("error_kind") == "in_use":
             steps = ["<b>Close everything using the card</b>: File Explorer windows, photo programs and open "
                      "documents. Then start the test again."]
@@ -603,6 +621,22 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
             steps = ["<b>Check the card is inserted properly</b> and not write-protected, then try again.",
                      "<b>If it keeps happening</b>, try another USB port or card reader, or the other type of test."]
         aside = ""
+    if r.get("backup_kept"):
+        restore = ("<b>Don’t use, delete files from or reformat the card yet.</b> Some of its original data is still "
+                   "saved on this PC. Keep the card, open the app and choose <i>Yes</i> when it offers to put the "
+                   "data back.")
+        if r.get("error_kind") == "blocked":
+            steps = [restore,
+                     "<b>Putting the data back needs the direct access that was blocked.</b> If you downloaded the app "
+                     "from the official release page, allow it in your security software for now (see <i>My security "
+                     "software warns about the app</i> in the README), put the data back, then remove the permission.",
+                     "<b>After that, test the card with the full test</b>, which security software doesn’t stop."]
+        else:
+            steps = [restore] + [x for x in steps if "can be used normally" not in x]
+        summ += (" <b>Important: some of the card’s original data has not been put back yet. Don’t use or "
+                 "reformat the card until it has; see the next steps.</b>")
+        if vclass == "v-good":
+            vclass = "v-warn"
     steps_html = "".join(f"<li>{s}</li>" for s in steps)
 
     # ---------- technical table
@@ -649,7 +683,8 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     claim_txt = f" (label says {claimed_s})" if claimed_gb else ""
 
     return f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>Storage Card Test Report</title><style>{CSS}</style></head>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>Storage Card Test Report</title><style>{CSS}</style></head>
 <body>
 <section class="page">
   <header class="top">
@@ -710,18 +745,46 @@ def _edge_print(html_path: str, pdf_path: str) -> bool:
         return False
     uri = pathlib.Path(os.path.abspath(html_path)).as_uri()
     # Edge is only run with its sandbox on (the app refuses to run as administrator).
-    profile = tempfile.mkdtemp(prefix="fmt-edge-")
     try:
         if os.path.exists(pdf_path):
             os.remove(pdf_path)
-        subprocess.run([edge, "--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
-                        f"--user-data-dir={profile}", "--no-pdf-header-footer", f"--print-to-pdf={pdf_path}", uri],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90, creationflags=0x08000000)
+    except OSError:
+        return False                      # an old file that can't be replaced must not pass for a new one
+    profile = tempfile.mkdtemp(prefix="fmt-edge-")
+    proc = None
+    try:
+        proc = subprocess.Popen([edge, "--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
+                                 f"--user-data-dir={profile}", "--no-pdf-header-footer",
+                                 f"--print-to-pdf={pdf_path}", uri],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                cwd=profile, creationflags=0x08000000)
+        proc.wait(timeout=90)
+    except OSError:
+        pass
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc.pid)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        return False
+    finally:
+        for _ in range(10):               # Edge's helper processes may hold the profile for a moment
+            shutil.rmtree(profile, ignore_errors=True)
+            if not os.path.exists(profile):
+                break
+            time.sleep(0.5)
+    return os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 1000
+
+
+def _kill_tree(pid: int) -> None:
+    """End Edge and every helper process it started."""
+    system = winio.known_folder(0x25) or r"C:\Windows\System32"            # CSIDL_SYSTEM
+    try:
+        subprocess.run([os.path.join(system, "taskkill.exe"), "/PID", str(pid), "/T", "/F"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, creationflags=0x08000000)
     except (OSError, subprocess.TimeoutExpired):
         pass
-    finally:
-        shutil.rmtree(profile, ignore_errors=True)
-    return os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 1000
 
 
 # Shown on screen only when the PDF couldn't be made, so people know how to get one; never printed.
@@ -752,15 +815,20 @@ def save_report(result: dict, brand: str = "", claimed_gb: float | None = None,
     stamp = datetime.fromisoformat(result["started"]).strftime("%Y-%m-%d %H%M") if result.get("started") else \
         datetime.now().strftime("%Y-%m-%d %H%M")
     kind = "quick test" if result["mode"] == "quick" else "full test"
+    brand = winio.clean_text(brand).strip()
     name = re.sub(r'[<>:"/\\|?*]+', "", f"{stamp} {brand or 'Card'} ({kind}) - {a['label']}").strip()[:120]
-    base_name, k = name, 2
-    while os.path.exists(os.path.join(folder, name + ".pdf")):
-        name = f"{base_name} ({k})"
-        k += 1
+    name = name.rstrip(". ")                       # Windows drops these from the end of file names
     raw_dir = os.path.join(folder, "Raw data")
     os.makedirs(raw_dir, exist_ok=True)
+    base_name, k = name, 2
+    while any(os.path.exists(x) for x in (os.path.join(folder, name + ".pdf"), os.path.join(folder, name + ".html"),
+                                          os.path.join(raw_dir, name + ".json"))):
+        name = f"{base_name} ({k})"
+        k += 1
+    # The card's own file names and serial number stay private: they aren't needed to read the result.
+    saved = dict(result, drive={k2: v for k2, v in result["drive"].items() if k2 not in ("entries", "serial")})
     with open(os.path.join(raw_dir, name + ".json"), "w", encoding="utf-8") as f:
-        json.dump({"brand": brand, "claimed_gb": claimed_gb, "verdict": a["label"], "result": result}, f, indent=1)
+        json.dump({"brand": brand, "claimed_gb": claimed_gb, "verdict": a["label"], "result": saved}, f, indent=1)
 
     page = build_html(result, brand, claimed_gb)
     fd, tmp_html = tempfile.mkstemp(prefix="fmt-report-", suffix=".html")

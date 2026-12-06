@@ -369,9 +369,13 @@ class App(tk.Tk):
         else:
             self.refresh_drives()
 
-    def _pending_for(self, letter: str) -> bool:
-        return any(m.get("_valid") and str(m.get("letter", "")).upper() == letter.upper()
-                   for m in engine.pending_backups())
+    def _pending_for(self, d: winio.DriveInfo) -> bool:
+        """Saved data from an earlier quick test may belong to this card, also if it now has another letter."""
+        def mine(m):
+            if str(m.get("letter", "")).upper() == d.letter.upper():
+                return True
+            return bool(m.get("serial")) and m.get("serial") == d.serial and m.get("length") == d.partition_length
+        return any(m.get("_valid") and mine(m) for m in engine.pending_backups())
 
     # ------------------------------------------------------------ running
     def busy(self) -> bool:
@@ -412,9 +416,10 @@ class App(tk.Tk):
 
         if mode == "quick" and not QUICK_TEST_ENABLED:
             return
-        if QUICK_TEST_ENABLED and self._pending_for(d.letter):
-            messagebox.showwarning(APP_NAME, f"Original data saved by an earlier quick test of {d.letter}: hasn’t "
-                                             "been put back yet. Put it back (or delete it) before testing again.")
+        if QUICK_TEST_ENABLED and self._pending_for(d):
+            messagebox.showwarning(APP_NAME, "Original data saved by an earlier quick test of this card (or of "
+                                             f"drive {d.letter}:) hasn’t been put back yet. Put it back (or delete "
+                                             "it) before testing again.")
             self._check_backups()
             return
 
@@ -473,7 +478,12 @@ class App(tk.Tk):
                 path, analysis = report.save_report(result.to_dict(), self.run_brand, self.run_claimed)
                 emit("finished", result=result, path=path, analysis=analysis)
             except Exception as e:  # noqa: BLE001
-                emit("finished", result=result, path=None, analysis=None, error=winio.describe(e))
+                try:                                   # the result still counts, even without a report file
+                    analysis = report.analyse(result.to_dict(), self.run_claimed)
+                except Exception:  # noqa: BLE001
+                    analysis = None
+                emit("finished", result=result, path=None, analysis=analysis,
+                     error=winio.describe(e) or type(e).__name__)
 
         self.phase_lbl.config(text="Starting…")
         self.worker = threading.Thread(target=work, daemon=True)

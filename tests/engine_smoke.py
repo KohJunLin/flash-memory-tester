@@ -18,6 +18,7 @@ from flashtester.winio import WinIOError
 
 MiB, GiB = 2**20, 2**30
 FAILS = []
+POLICY_DENIES_WRITES = [False]          # simulated Group Policy for the quick test
 
 
 def check(name, cond, detail=""):
@@ -149,6 +150,13 @@ def full_suite(base):
     r, a, left = run_full(os.path.join(base, "f-swap"), "healthy", wipe=True, swap=True)
     check("card swapped before wipe: nothing deleted", left == ["photo.jpg"], left)
     check("card swapped before wipe: clear error", "no longer the card" in (r.fatal_error or ""), r.fatal_error)
+    folder = os.path.join(base, "f-swap")
+    os.makedirs(os.path.join(folder, engine.TEST_DIR))          # the other card's own test folder
+    sim = make_sim_drive(folder, FULL_TOTAL)
+    engine.winio.get_drive_info = lambda letter: dataclasses.replace(sim, volume_serial=sim.volume_serial + 1)
+    r = engine.FullTest(sim, lambda *a_, **k_: None, threading.Event(), wipe_first=True).run()
+    check("card swapped before wipe: its own test folder is left alone",
+          engine.TEST_DIR in os.listdir(folder) and "no longer the card" in (r.fatal_error or ""), os.listdir(folder))
 
     r, a, _ = run_full(os.path.join(base, "f-discard"), "discard", capacity=192 * MiB)
     check("fake (discards data) detected", a["kind"] == "fake", a["kind"])
@@ -204,6 +212,7 @@ class SimVolume:
         self.length, self.behaviour, self.capacity = length, behaviour, capacity
         self.unreadable, self.write_protect = unreadable, write_protect
         self.store = {}              # physical sector -> bytes
+        self.serial = "SIM"
         self.gone = False
         self.disconnect_after_reads = None
         self.deny_after_writes = None
@@ -282,6 +291,8 @@ def run_quick(base, dev, cancel_phase=None, keep_folder=False):
     engine.winio.is_testable_removable = lambda letter: letter == "Z"
     engine.winio.app_drive_letters = lambda: {"C"}
     engine.winio.device_present = lambda letter: not dev.gone
+    engine.winio.list_removable_drives = lambda: []
+    engine.winio.removable_writes_denied = lambda: POLICY_DENIES_WRITES[0]
     engine._LockedVolume = lambda letter: dev
     engine.QUICK_SAMPLE_SIZE = 64 * 1024
     drive = winio.DriveInfo(letter="Z", label="SIM", filesystem="exFAT", total=dev.length, free=dev.length,
@@ -350,6 +361,7 @@ def quick_suite(base):
         check("restore refused: backup removed after restore", engine.pending_backups() == [])
 
     backup_safety_suite(base, L)
+    audit_fix_suite(base, L)
 
     dev = SimVolume(L)
     dev.deny_after_writes = 1 + 200                   # security software steps in part-way through
@@ -528,6 +540,139 @@ def backup_safety_suite(base, L):
     check("unfinished backup (data file only) cleaned up", not os.path.exists(orphan) and not os.path.exists(tmp))
 
 
+def audit_fix_suite(base, L):
+    print("Quick test: fixes from the v1.1.1 audits")
+    # #1: an error with no message never reads as a pass
+    dev = SimVolume(L)
+    real_fill = engine.Pattern.fill
+    engine.Pattern.fill = lambda *a_, **k_: (_ for _ in ()).throw(MemoryError())
+    try:
+        r, a, pend = run_quick(base, dev)
+    finally:
+        engine.Pattern.fill = real_fill
+    check("error with no message: reported as an error, not a pass",
+          a["kind"] in ("error", "incomplete") and r.fatal_error, f"{a['kind']} err={r.fatal_error!r}")
+    check("error with no message: card restored", not dev.damaged_sectors() and pend == [])
+    stale = dict(r.to_dict(), fatal_error=None, completed=False)     # an old result with no message at all
+    check("unfinished result with no error text isn't a pass", report.analyse(stale, 8)["kind"] != "pass",
+          report.analyse(stale, 8)["kind"])
+
+    # #2: data still saved on the PC: the report says so before anything else, whatever the verdict
+    dev = SimVolume(L)
+    dev.deny_after_writes = 1 + 256 + 10
+    r, a, pend = run_quick(base, dev)
+    page = report.build_html(r.to_dict(), "Sim", 8)
+    check("backup kept: report never says 'used normally'", "can be used normally" not in page and
+          "Don’t use, delete files from or reformat the card yet" in page, a["kind"])
+    check("backup kept: verdict box isn't green", 'class="verdict v-good"' not in page)
+    for m in engine.pending_backups():
+        engine.discard_backup(m)
+    dev = SimVolume(L)
+    dev.deny_after_writes = 1 + 200                   # blocked part-way, and the restore is blocked too
+    r, a, pend = run_quick(base, dev)
+    page = report.build_html(r.to_dict(), "Sim", 8)
+    check("blocked part-way with data kept: steps say to put the data back first",
+          r.backup_kept and page.index("Don’t use, delete files") < page.index("full test") and
+          "you don’t need to change any settings" not in page, f"kept={r.backup_kept}")
+    ok, msg = engine.restore_backup(pend[0]) if pend else (True, "")
+    check("restore blocked: message doesn't send people to the full test", not ok and "full test" not in msg
+          and "Don't use" in msg, msg)
+    dev.deny_after_writes = None
+    if pend:
+        engine.restore_backup(engine.pending_backups()[0])
+
+    # #9: Group Policy forbids writing to removable drives
+    dev = SimVolume(L, "denied")
+    POLICY_DENIES_WRITES[0] = True
+    r, a, pend = run_quick(base, dev)
+    POLICY_DENIES_WRITES[0] = False
+    check("policy blocks writes: told so, not sent to security software",
+          r.error_kind == "policy" and "policy" in (r.fatal_error or ""), f"{r.error_kind} {r.fatal_error}")
+    page = report.build_html(r.to_dict(), "Sim", 8)
+    check("policy blocks writes: report says to ask whoever manages the PC", "Ask whoever manages" in page)
+
+    # L3: a different card was locked than the one confirmed
+    dev = SimVolume(L)
+    dev.serial = "OTHER"
+    r, a, pend = run_quick(base, dev)
+    check("card swapped just before locking: stopped, nothing written",
+          "no longer the card" in (r.fatal_error or "") and not dev.store and pend == [], r.fatal_error)
+
+    # #9: a card that refuses every test write is judged, not "could not run"
+    dev = SimVolume(L)
+    real_write = dev.write
+
+    def refuse(buf, pos, n):
+        if n == engine.QUICK_SAMPLE_SIZE:
+            raise WinIOError(1117, "Write failed (Windows error 1117: I/O device error)")
+        return real_write(buf, pos, n)
+    dev.write = refuse
+    r, a, pend = run_quick(base, dev)
+    check("card refusing every test write: judged faulty", a["kind"] in ("not_saving", "faulty"),
+          f"{a['kind']} err={r.fatal_error}")
+    for m in engine.pending_backups():
+        engine.discard_backup(m)
+
+    # #10: the card came back under another drive letter
+    dev, meta = kept_backup(base, L)
+    moved = winio.DriveInfo(letter="Y", serial="SIM", partition_length=L)
+    engine.winio.list_removable_drives = lambda: [moved]
+    check("card back under another letter is found", engine.backup_card_letter(meta) == "Y")
+    engine.winio.list_removable_drives = lambda: [moved, dataclasses.replace(moved, letter="X")]
+    check("two look-alike cards: original letter kept", engine.backup_card_letter(meta) == "Z")
+    engine.winio.list_removable_drives = lambda: []
+    engine.discard_backup(meta)
+
+    # L1: some spots unreadable and every readable one holds other data: a different card, refused
+    dev, meta = kept_backup(base, L)
+    p3 = meta["positions"][3]
+    for p_ in meta["positions"]:
+        for k in range(p_ // 4096, (p_ + engine.QUICK_SAMPLE_SIZE) // 4096):
+            dev.store[k] = b"w" * 4096
+    before = dict(dev.store)
+    dev.unreadable = [(p3, p3 + engine.QUICK_SAMPLE_SIZE)]
+    ok, msg = engine.restore_backup(engine.pending_backups()[0])
+    dev.unreadable = ()
+    check("different card with an unreadable spot: nothing written", not ok and dev.store == before, msg)
+    engine.discard_backup(engine.pending_backups()[0])
+
+    # #3: only the last spots failing on a genuine card is wear, not fake capacity
+    base_r = dict(mode="quick", drive=dict(letter="Z", total=32 * GiB, disk_size=32 * GiB + MiB,
+                                           partition_length=32 * GiB), tested_bytes=256 * MiB, bad_bytes=2 * MiB,
+                  first_bad_offset=0, last_good_before_bad=None, aliased_sectors=0, alias_period=None,
+                  completed=True, samples=256, checked_samples=256, bad_samples=2,
+                  cells=["good"] * 254 + ["bad"] * 2, write_errors=0, read_errors=0)
+    k = report.analyse(base_r, 32)["kind"]
+    check("worn last spots on a genuine card: faulty, not fake", k == "faulty", k)
+    fake = dict(base_r, bad_samples=128, cells=["good"] * 128 + ["bad"] * 128)
+    check("half the card failing from one point: still fake", report.analyse(fake, 32)["kind"] == "fake")
+
+    # #4 / #6 / L7 / L9: report files
+    folder = os.path.join(base, "reports")
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    real_pdf = report.html_to_pdf
+    report.html_to_pdf = lambda h, p_: False
+    try:
+        res = dict(r.to_dict(), started="2026-12-06T10:00:00")
+        res["drive"] = dict(res["drive"], entries=["Holiday photos"], serial="SECRET")
+        p1, _ = report.save_report(res, "Sim\tCard\n", 8, folder=folder)
+        p2, _ = report.save_report(res, "Sim\tCard\n", 8, folder=folder)
+    finally:
+        report.html_to_pdf = real_pdf
+    raws = os.listdir(os.path.join(folder, "Raw data"))
+    check("same-minute HTML reports don't overwrite each other", p1 != p2 and os.path.exists(p1) and len(raws) == 2,
+          f"{p1} {p2}")
+    check("brand with control characters still saves", os.path.basename(p1).startswith("2026-12-06 1000 SimCard"),
+          os.path.basename(p1))
+    raw = open(os.path.join(folder, "Raw data", raws[0]), encoding="utf-8").read()
+    check("raw data leaves out the card's file names and serial", "Holiday photos" not in raw and "SECRET" not in raw)
+    check("report blocks scripts and loading", "Content-Security-Policy" in open(p1, encoding="utf-8").read())
+
+    # L5: invisible characters in card text are dropped
+    check("bidi and control characters stripped", winio.clean_text("ab\u202ecd\x07e\u200b") == "abcde")
+
+
 def restore_edge_suite(base, L):
     print("Quick test: restore edge cases")
     size = engine.QUICK_SAMPLE_SIZE
@@ -633,7 +778,9 @@ def report_suite():
 if __name__ == "__main__":
     work = sys.argv[1]
     os.makedirs(work, exist_ok=True)
-    originals = {k: getattr(winio, k) for k in ("get_drive_info", "device_present", "is_testable_removable", "app_drive_letters", "app_data_folder")}
+    originals = {k: getattr(winio, k) for k in ("get_drive_info", "device_present", "is_testable_removable",
+                                                "app_drive_letters", "app_data_folder", "list_removable_drives",
+                                                "removable_writes_denied")}
     try:
         full_suite(work)
         for k, v in originals.items():
