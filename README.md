@@ -21,7 +21,7 @@ new photos and files look saved but are lost. This app finds out before you lose
 - **Handles problems safely:** a drive that's pulled out, a full PC drive, or security software that
   blocks the test gives a clear message, not a wrong verdict.
 
-Version 1.1.3.
+Version 1.1.4.
 
 ---
 
