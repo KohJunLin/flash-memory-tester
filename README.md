@@ -7,7 +7,7 @@ Cheap cards bought online are often fake. A fake card claims to hold, say, 128 G
 much less. It seems to work until that real limit is reached. After that, new photos and files look
 saved but are lost. This app finds out before you lose anything.
 
-Version 1.1.1.
+Version 1.1.2.
 
 ---
 
