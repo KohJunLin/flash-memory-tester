@@ -66,6 +66,8 @@ def duration(r: dict) -> str:
     return minutes(sec).capitalize()
 
 
+HOME_URL = "github.com/KohJunLin/flash-memory-tester"
+
 # ----------------------------------------------------------------- verdict
 def _normalise(r: dict) -> dict:
     """A run that didn't finish, wasn't stopped and didn't lose the card ended in an error, even if the
@@ -120,11 +122,12 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
         cells = r["cells"]
         idx = next((i for i, c in enumerate(cells) if c in ("bad", "partial")), None)
         if idx is not None:
-            after = [c for c in cells[idx:] if c != "untested"]
+            after = [c for c in cells[idx:] if c not in ("untested", "written")]
             # Fakes lose a large share of the card. Only the last few spots failing is wear or a fault.
             fake = r["bad_samples"] >= 2 and sum(c != "good" for c in after) >= 0.9 * len(after) and idx > 0 \
                 and idx < 0.97 * len(cells)
             a["first_bad_index"] = idx
+            a["end_only"] = idx >= 0.97 * len(cells)
     if a["wrap"]:
         # Wrap-around measures the real capacity directly, wherever the first error appeared.
         fake = True
@@ -148,6 +151,7 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
             tail = tested - fb
             # A fake stores its first part correctly, so failures must start after a working area.
             fake = bad >= 0.9 * tail and bad >= 0.01 * tested and 0 < fb < 0.97 * tested
+            a["end_only"] = fb >= 0.97 * tested
         # Test positions start at the free space, so add the space existing files occupy (approximate:
         # file systems don't always put free space after the files).
         a["usable"] = existing + fb if fake else max(tested - bad, 0)
@@ -307,9 +311,14 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     elif kind == "faulty":
         what = f"{r['bad_samples']} of {n} spots checked" if quick else f"{size(r['bad_bytes'])} of the {gb(tested)} tested"
         head = f"Faulty. {what} could not hold data reliably."
-        summ = ("The errors are not in one block at the end of the card, so this does not look like a "
-                "capacity fake. It points to failing or poor-quality memory. Data stored on this card may be "
-                "corrupted.")
+        if a.get("end_only"):
+            summ = ("The errors are only in the last few percent of the card. A capacity fake loses a much larger "
+                    "share, so this points to worn or faulty memory near the end of the card rather than a fake. "
+                    "Data stored there may be corrupted.")
+        else:
+            summ = ("The errors are not in one block at the end of the card, so this does not look like a "
+                    "capacity fake. It points to failing or poor-quality memory. Data stored on this card may be "
+                    "corrupted.")
     elif kind == "incomplete" and a.get("nothing_checked"):
         head = "The test stopped before any data was checked."
         summ = "No conclusion can be drawn about the card yet. Run the test again and let it finish."
@@ -505,7 +514,9 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         else:
             f.append("<b>Data is thrown away:</b> spots above the limit returned content that did not contain the test data.")
     elif kind == "faulty":
-        f.append(f"<b>Errors were found in {'%d of %d spots' % (r['bad_samples'], n) if quick else size(r['bad_bytes']) + ' of data'}</b>, spread across the card rather than in one block at the end.")
+        where = ("only in the last few percent of the card" if a.get("end_only") else
+                 "spread across the card rather than in one block at the end")
+        f.append(f"<b>Errors were found in {'%d of %d spots' % (r['bad_samples'], n) if quick else size(r['bad_bytes']) + ' of data'}</b>, {where}.")
     if r["write_errors"] or r["read_errors"]:
         f.append(f"<b>The card reported {r['write_errors']} write error(s) and {r['read_errors']} read error(s).</b>")
     elif kind in ("fake", "faulty", "not_saving"):
@@ -608,8 +619,8 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
             steps = ["<b>Use the full test instead.</b> It writes ordinary files, so security software doesn’t "
                      "stop it, and you don’t need to change any settings.",
                      "<b>If you want the quick test anyway</b>, follow <i>My security software warns about the "
-                     "app</i> in the README: allow only the official download, kept in a protected folder such "
-                     "as Program Files, and remove the permission again after testing."]
+                     f"app</i> in the instructions at {HOME_URL}: allow only the official download, kept in a "
+                     "protected folder such as Program Files, and remove the permission again after testing."]
         elif r.get("error_kind") == "policy":
             steps = ["<b>Ask whoever manages this computer</b> (for example your workplace or school IT team) "
                      "whether writing to memory cards and USB drives can be allowed.",
@@ -622,6 +633,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                      "<b>If it keeps happening</b>, try another USB port or card reader, or the other type of test."]
         aside = ""
     if r.get("backup_kept"):
+        aside = ""
         restore = ("<b>Don’t use, delete files from or reformat the card yet.</b> Some of its original data is still "
                    "saved on this PC. Keep the card, open the app and choose <i>Yes</i> when it offers to put the "
                    "data back.")
@@ -629,7 +641,8 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
             steps = [restore,
                      "<b>Putting the data back needs the direct access that was blocked.</b> If you downloaded the app "
                      "from the official release page, allow it in your security software for now (see <i>My security "
-                     "software warns about the app</i> in the README), put the data back, then remove the permission.",
+                     f"software warns about the app</i> in the instructions at {HOME_URL}), put the data back, then "
+                     "remove the permission.",
                      "<b>After that, test the card with the full test</b>, which security software doesn’t stop."]
         else:
             steps = [restore] + [x for x in steps if "can be used normally" not in x]
@@ -827,7 +840,7 @@ def save_report(result: dict, brand: str = "", claimed_gb: float | None = None,
         k += 1
     # The card's own file names and serial number stay private: they aren't needed to read the result.
     saved = dict(result, drive={k2: v for k2, v in result["drive"].items() if k2 not in ("entries", "serial")})
-    with open(os.path.join(raw_dir, name + ".json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(raw_dir, name + ".json"), "x", encoding="utf-8") as f:
         json.dump({"brand": brand, "claimed_gb": claimed_gb, "verdict": a["label"], "result": saved}, f, indent=1)
 
     page = build_html(result, brand, claimed_gb)
@@ -839,7 +852,7 @@ def save_report(result: dict, brand: str = "", claimed_gb: float | None = None,
         os.remove(tmp_html)
         return pdf, a
     html_out = os.path.join(folder, name + ".html")
-    with open(html_out, "w", encoding="utf-8") as f:
+    with open(html_out, "x", encoding="utf-8") as f:
         f.write(page.replace("<body>", "<body>\n" + PDF_HINT, 1))
     os.remove(tmp_html)
     return html_out, a

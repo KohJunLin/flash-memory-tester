@@ -637,7 +637,7 @@ def audit_fix_suite(base, L):
     engine.discard_backup(engine.pending_backups()[0])
 
     # #3: only the last spots failing on a genuine card is wear, not fake capacity
-    base_r = dict(mode="quick", drive=dict(letter="Z", total=32 * GiB, disk_size=32 * GiB + MiB,
+    base_r = dict(engine.TestResult(mode="quick", drive={}).to_dict(), mode="quick", drive=dict(letter="Z", total=32 * GiB, disk_size=32 * GiB + MiB,
                                            partition_length=32 * GiB), tested_bytes=256 * MiB, bad_bytes=2 * MiB,
                   first_bad_offset=0, last_good_before_bad=None, aliased_sectors=0, alias_period=None,
                   completed=True, samples=256, checked_samples=256, bad_samples=2,
@@ -671,6 +671,52 @@ def audit_fix_suite(base, L):
 
     # L5: invisible characters in card text are dropped
     check("bidi and control characters stripped", winio.clean_text("ab\u202ecd\x07e\u200b") == "abcde")
+    check("lone surrogates and separators stripped", winio.clean_text("a\ud83d\u2028b\ue000") == "ab")
+
+    # second-round fixes
+    stopped = dict(base_r, cancelled=True, completed=False, bad_samples=2,
+                   cells=["good"] * 20 + ["bad"] * 2 + ["good"] * 20 + ["written"] * 214)
+    a = report.analyse(stopped, 32)
+    check("stopped early: spots never read back don't make a card 'fake so far'", not a.get("fake_so_far"), a)
+    page = report.build_html(dict(base_r, cells=["good"] * 251 + ["bad"] * 5, bad_samples=5), "Sim", 32)
+    check("failures only at the very end: report says so", "only in the last few percent" in page and
+          "not in one block at the end" not in page)
+    check("access denied: only Windows error 5 counts",
+          engine._access_denied(WinIOError(5, "x")) and not engine._access_denied(WinIOError(13, "x"))
+          and not engine._access_denied(OSError(13, "x")) and engine._access_denied(OSError(13, "x", None, 5)))
+
+    real_handle = engine.Handle
+
+    class Tamper(real_handle):
+        def __init__(self, path, *a_, **k_):
+            if str(path).endswith(".bin"):
+                with open(path, "r+b") as f_:
+                    f_.write(b"tampered")
+            super().__init__(path, *a_, **k_)
+    engine.Handle = Tamper
+    dev = SimVolume(L)
+    try:
+        r, a, pend = run_quick(base, dev)
+    finally:
+        engine.Handle = real_handle
+    check("saved data changed before it was locked: stopped, card untouched",
+          "changed by another program" in (r.fatal_error or "") and not dev.damaged_sectors() and pend == [],
+          r.fatal_error)
+
+    folder = os.path.join(base, "wipe-names")
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    open(os.path.join(folder, "Private name.docx"), "w").close()
+    real_remove = engine._remove_any
+    engine._remove_any = lambda path: (_ for _ in ()).throw(PermissionError(13, "Access is denied", path))
+    try:
+        engine.wipe_drive(make_sim_drive(folder, FULL_TOTAL))
+        msg = ""
+    except OSError as e:
+        msg = winio.describe(e)
+    finally:
+        engine._remove_any = real_remove
+    check("file that can't be deleted: error doesn't name it", msg and "Private" not in msg, msg)
 
 
 def restore_edge_suite(base, L):

@@ -316,8 +316,8 @@ class App(tk.Tk):
                                        f"{winio.app_data_folder()}.)", icon="warning"):
                     engine.discard_backup(meta)
                 continue
-            when = str(meta.get("created", "")).replace("T", " ")
-            label = str(meta.get("label") or "no label")[:40]
+            when = winio.clean_text(str(meta.get("created", "")).replace("T", " "))[:20]
+            label = winio.clean_text(str(meta.get("label") or "no label"))[:40]
             ans = messagebox.askyesnocancel(
                 APP_NAME,
                 f"A quick test of the card in drive {meta['letter']}: ({label}, {winio.fmt_gb(meta['length'])}) "

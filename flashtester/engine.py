@@ -80,7 +80,9 @@ def _error_text(e: BaseException) -> str:
 def _access_denied(e: BaseException) -> bool:
     if getattr(e, "error_kind", "") == "blocked":
         return True
-    return isinstance(e, OSError) and (getattr(e, "winerror", None) == 5 or e.errno in (5, 13))
+    if isinstance(e, WinIOError):
+        return e.errno == 5                       # its errno is the Windows error code
+    return isinstance(e, OSError) and getattr(e, "winerror", None) == 5
 
 
 # ------------------------------------------------------------------ result
@@ -232,7 +234,7 @@ class _Base:
             self.res.disconnected = True
             self.res.fatal_error = _error_text(e)
         except Exception as e:  # noqa: BLE001 - surfaced to the user
-            if _access_denied(e) and winio.removable_writes_denied():
+            if _access_denied(e) and not isinstance(e, WritesBlockedMidway) and winio.removable_writes_denied():
                 e = WritesDeniedByPolicy()
             self.res.fatal_error = _error_text(e)
             self.res.error_kind = getattr(e, "error_kind", "")
@@ -280,7 +282,12 @@ def wipe_drive(drive: winio.DriveInfo, log: Event | None = None) -> None:
     for name in os.listdir(root):
         if name.lower() == "system volume information":
             continue
-        _remove_any(os.path.join(root, name))
+        try:
+            _remove_any(os.path.join(root, name))
+        except OSError as e:
+            # Without the file's name: it belongs to the card's owner and would end up in the report.
+            reason = (e.strerror or "unknown error").rstrip(".")
+            raise OSError(e.errno, f"A file or folder on the card could not be deleted ({reason})") from e
     if log:
         log("log", text="Deleted existing files on the card.")
 
@@ -311,14 +318,14 @@ class FullTest(_Base):
         self._own_dir = False
         try:
             try:
+                # The card may have been swapped, or the letter reused, since the user confirmed.
+                now = winio.get_drive_info(self.drive.letter)
+                if now is None:
+                    raise DeviceDisconnected()
+                if not self.drive.same_card(now) or not winio.is_testable_removable(self.drive.letter):
+                    raise RuntimeError(f"Drive {self.drive.letter}: is no longer the card you confirmed, so "
+                                       "nothing was deleted or changed. Check the card and start the test again.")
                 if self.wipe_first:
-                    # The card may have been swapped, or the letter reused, since the user confirmed.
-                    now = winio.get_drive_info(self.drive.letter)
-                    if now is None:
-                        raise DeviceDisconnected()
-                    if not self.drive.same_card(now) or not winio.is_testable_removable(self.drive.letter):
-                        raise RuntimeError(f"Drive {self.drive.letter}: is no longer the card you confirmed, so "
-                                           "nothing was deleted. Check the card and start the test again.")
                     self.phase("Deleting existing files", 0)
                     wipe_drive(self.drive, self.emit)
                 self._own_dir = True             # from here on, the test folder is this run's to tidy up
@@ -893,7 +900,7 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
             vol = _LockedVolume(letter)
         except (WinIOError, RuntimeError) as e:
             return False, f"Could not open the card in {letter}: ({winio.describe(e)})."
-        if vol.length != meta["length"]:
+        if vol.length != meta["length"] or (vol.serial and meta.get("serial") and vol.serial != meta["serial"]):
             return False, f"The card in {letter}: is not the one that was being tested. Insert that card and try again."
 
         # 1. look at every spot first, and write nothing unless this test's data is really there
@@ -1043,7 +1050,8 @@ class QuickTest(_Base):
             self.io_error(e)
             raise
         # The card could have been swapped in the moment before it was locked.
-        if (now.partition_length and vol.length != now.partition_length) or vol.serial != now.serial:
+        if (now.partition_length and vol.length != now.partition_length) or \
+                (vol.serial and now.serial and vol.serial != now.serial):
             vol.close()
             self.vol = None
             raise RuntimeError(f"Drive {self.drive.letter}: is no longer the card you confirmed, so nothing was "
@@ -1095,6 +1103,7 @@ class QuickTest(_Base):
             t0 = time.time()
             noisy: list[int] = []
             again = AlignedBuffer(SECT)
+            saved = hashlib.sha256()                 # of the data as it came off the card
             try:
                 with open(bin_path, "wb") as f:
                     for i, p in enumerate(pos):
@@ -1109,6 +1118,7 @@ class QuickTest(_Base):
                             self.io_error(e)
                             unreadable.add(i)        # never written to, never restored
                             buf.view[:] = bytes(self.size)
+                        saved.update(buf.view)
                         f.write(buf.view)
                         self.progress((i + 1) * self.size, self.n * self.size, t0)
                     f.flush()
@@ -1123,6 +1133,9 @@ class QuickTest(_Base):
                 backup.read(buf, self.size)
                 h.update(buf.view)
             self._bin_sha = h.hexdigest()
+            if self._bin_sha != saved.hexdigest():   # changed between saving and locking it
+                raise RuntimeError("The card's data saved on this PC was changed by another program, so the test "
+                                   "was stopped before anything on the card was changed.")
             meta = {"version": BACKUP_VERSION, "letter": self.drive.letter, "serial": self.drive.serial,
                     "label": self.drive.label, "volume_serial": self.drive.volume_serial,
                     "length": length, "bin_sha256": self._bin_sha, "positions": pos,
@@ -1320,7 +1333,7 @@ class QuickTest(_Base):
         afterwards can't store data: it is counted as faulty, and saving its data wouldn't help."""
         res = self.res
         res.restore_problems = 0
-        refused = keep = lost = 0
+        refused = keep = lost = unchecked = 0
         judge = _SpotJudge(Pattern(self.run_id, self.size), pos, self.size)
         self.phase("Restoring the card's original data", len(pos) * self.size)
         t0 = time.time()
@@ -1361,6 +1374,8 @@ class QuickTest(_Base):
                         lost += 1
                         self._mark(i, "bad")
                         res.bad_bytes += self.size
+                    else:
+                        unchecked += 1
             self.progress((k + 1) * self.size, len(pos) * self.size, t0)
         if refused:
             res.notes.append(f"{refused} spot(s) could not be written back.")
@@ -1369,4 +1384,7 @@ class QuickTest(_Base):
         if lost:
             res.notes.append(f"{lost} spot(s) that passed the test could not store their original data again "
                              "afterwards, so the card is faulty there.")
+        if unchecked:
+            res.notes.append(f"{unchecked} spot(s) that were not checked before the test stopped could not store "
+                             "their original data again, which suggests a fault there.")
         return refused == 0 and keep == 0

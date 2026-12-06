@@ -20,7 +20,7 @@ Version 1.1.1.
 - A card reader or USB port where your card shows up in File Explorer with a drive letter, such as `E:`
   (shown in File Explorer next to the card's name).
 - The card must open in File Explorer. A brand-new card does.
-- About 50 MB of free space on the PC.
+- About 300 MB of free space on the PC (the quick test briefly keeps a copy of part of the card).
 - Microsoft Edge, which comes with Windows. The app uses it to make the PDF. If Edge is missing or
   can't make it, you get the report as a web page instead, which you can still save as a PDF.
 
@@ -52,7 +52,7 @@ The window has three numbered steps.
 
 1. **Card to test.** Insert the card, then pick it from the list. If it is not there, press **Refresh**.
    Your card is the one that appeared when you plugged it in; the list shows its drive letter, name and
-   size. Below the list the app shows its free space and how many files are on it.
+   size. Below the list the app shows its free space and how many files and folders are on it.
 2. **What does the card's label say?** Optional. Type the brand and model (for example
    *SanDisk Ultra*) and the size printed on the card in GB (for example `128`; for a 1 TB card type
    `1000`). These go in the report.
@@ -71,7 +71,7 @@ checked:
 | Red | Fails |
 
 When the test ends, the result appears at the bottom of the window and the report opens.
-To stop early, press **Cancel**. You still get a report for the part already checked.
+To stop early, press **Cancel** and answer **Yes**. You still get a report for the part already checked.
 
 When you have finished, take the card out safely: click the card in File Explorer with the right
 mouse button and choose **Eject**, then remove it.
@@ -99,13 +99,17 @@ you twice before it deletes anything. Deleted files do not go to the Recycle Bin
 | Result | What it means | What to do |
 |---|---|---|
 | **Passed** | The card works across all the space tested. | Use it normally. Keep backups of important files, as with any card. After a quick test, run a full test if you want complete certainty. |
-| **Passed for the part tested** | The part Windows can reach works, but Windows can only reach part of the card (less than 90%). A fake card could still pass like this. | Back up the card, then erase it with the free *SD Card Formatter* app from the SD Association so the whole card is usable, and test again. |
+| **Passed for the part tested** | The part Windows can reach works, but Windows can only reach part of the card (less than 90%). A fake card could still pass like this. | Back up the card using the device it came from (camera, Raspberry Pi), since Windows can't read the hidden part. Then erase it with the free *SD Card Formatter* app from the SD Association so the whole card is usable, and test again. |
 | **Not genuine (fake capacity)** | The card holds much less than it claims. The report says roughly how much really works. | Stop using it for anything you want to keep. Ask the seller for a refund and report the listing. Keep the report, packaging and proof of purchase as evidence. |
 | **Faulty** | The size is real, but parts of the card do not store data reliably. | Copy important files off and check they open. Stop using the card. Ask for a warranty replacement. |
 | **Faulty (not saving data)** | The card no longer saves anything new. It has usually locked itself read-only because it is worn out or broken. | Copy your files off now, while they can still be read. The card can't be repaired. Ask for a warranty replacement. |
 | **Test incomplete** / **Stopped** | The test was cancelled, the card was disconnected, or something interrupted it. The report covers only what was checked. | Run the test again and let it finish. If the card keeps disconnecting, try another USB port or reader. A card that keeps dropping out can itself be faulty or fake. |
-| **The test could not run** | Nothing was tested. A message box gives the reason, and the report says "Nothing was tested" and gives next steps for that reason. | Follow the report's next steps, or see *Problems and fixes* below. |
-| **Some of the card's original data could not be put back yet** | After a quick test, part of the card's own data is still saved on your PC instead of on the card. The report says so at the top of its next steps, whatever the result. | Don't use, delete files from or reformat the card. Answer **Yes** when the app offers to put the data back. See *The app asks about a quick test that "was stopped…"* below. |
+| **The test could not run** | Nothing was tested. A message box gives the reason. The report says "Nothing was tested" and gives next steps for that reason. | Follow the report's next steps, or see *Problems and fixes* below. |
+
+> **If the app says "Some of the card's original data could not be put back yet":** part of the
+> card's own data is still saved on your PC instead of on the card. The report says so first,
+> whatever the result. Don't use, delete files from or reformat the card. Answer **Yes** when the
+> app offers to put the data back. See *The app asks about a quick test that "was stopped…"* below.
 
 The report has more detail: what was tested, a map of the card, what the result means and the
 recommended next steps.
@@ -113,7 +117,8 @@ recommended next steps.
 ### Where are my reports?
 
 In your **Documents** folder, in **Flash Tester Reports**. Press **Open reports folder** in the app
-to go there. Each report's file name has the date, the brand you typed, the test type and the result.
+to go there. Each report's file name has the date, the brand you typed (or *Card*), the test type and
+the result.
 The **Raw data** folder next to them holds the same results in a technical format; you can ignore it.
 
 ### Is my data safe?
@@ -123,7 +128,7 @@ The **Raw data** folder next to them holds the same results in a technical forma
   cancel or if there is an error. If the data can't be put back (for example the card was pulled
   out), the app tells you straight away, keeps the saved copy, and offers to put it back, also the
   next time you open the app. Don't use or reformat the card until that has been done.
-- **Full test:** your files stay on the card. The test only uses free space and removes its test data
+- **Full test:** your files stay on the card. The test only uses free space and deletes its test folder
   at the end. The only exception is if you tick *Delete all files on the card first*.
 - Even so, if the card holds the only copy of something important, **copy it to your PC first**. A
   fake or faulty card can lose files on its own, test or no test.
@@ -137,8 +142,8 @@ drives and SSDs are never listed. Some card readers, mostly built-in laptop ones
 look like fixed hard drives and are not listed either. Try a USB card reader.
 
 **A folder called `FlashTester-testdata` is left on the card.**
-The full test normally deletes it at the end. If the card was pulled out or the app was closed, it
-stays behind. It only holds test data: delete it.
+The full test normally deletes it at the end. If the card was pulled out, or the PC or app crashed
+or lost power, it stays behind. It only holds test data: delete it.
 
 **"This card is write-protected."**
 Full-size SD cards have a small lock switch on the side. Slide it towards the metal contacts, take
@@ -158,14 +163,16 @@ the app write to the card part-way through the test…"**.
 **The simplest fix is to use the full test instead.** It writes normal files, so security software
 doesn't stop it, and you don't need to change any settings. Most people should do this.
 
-If you want the quick test anyway:
+#### If you still want the quick test
 
 1. Only go on if you downloaded the app from the official Releases page. If you are not sure where
    your copy came from, choose **Block** (or similar) in the warning, delete the file and download
    it again.
-2. Move the app to a protected folder first. Security programs usually trust a program by where its
-   file is. A protected folder stops other programs replacing the file and getting that trust. This
-   needs an administrator account on the PC; if you don't have one, use the full test.
+2. Move the app to a protected folder first. Security programs remember the trusted app by its
+   location. In a protected folder, no other program can swap in a different file and take over that
+   trust. This needs an administrator account on the PC; if you don't have one, use the full test.
+   (The app still unpacks part of itself into a temporary folder each time it runs, so only keep the
+   permission while you are testing.)
    - Open File Explorer and go to `C:\Program Files`.
    - Right-click an empty area, choose **New → Folder** and name it `Flash Memory Tester`. Windows
      asks for administrator permission: click **Continue** (or enter an administrator password).
@@ -175,6 +182,9 @@ If you want the quick test anyway:
      new folder and press **Ctrl+V**. Click **Continue** if asked.
    - Delete the copy in Downloads or on the Desktop, so you don't start the wrong one later.
    - Start the app from the new folder by double-clicking it, as usual (not as administrator).
+   - Optional check: open PowerShell and run
+     `icacls "C:\Program Files\Flash Memory Tester\FlashMemoryTester.exe"`. Only *Administrators*,
+     *SYSTEM* and similar should have `(F)` or `(M)`; *Users* and your own name should show only `(RX)`.
 3. Run the quick test. When your security program warns about **FlashMemoryTester.exe** in
    `C:\Program Files\Flash Memory Tester`, choose to allow or trust it (for example **Trust** in
    Acronis). Then start the test again.
@@ -183,9 +193,12 @@ If you want the quick test anyway:
 
 If security software blocks the app part-way through a quick test, the test stops without a result
 and the app puts the card's data back straight away. If that is blocked too, the data stays saved on
-the PC. Putting it back needs the same access that was blocked, so the full test can't help here:
-don't use or reformat the card, allow the app as above, restart it and answer **Yes** when it offers
-to put the data back. Then remove the permission again.
+the PC, and putting it back needs the same access that was blocked (the full test can't help here):
+
+1. Don't use or reformat the card.
+2. Allow the app as above.
+3. Restart the app and answer **Yes** when it offers to put the data back.
+4. Remove the permission again.
 
 **"Windows is set up not to allow writing to removable drives…"**
 Some PCs, mostly work or school ones, have a policy that blocks writing to memory cards and USB
@@ -197,7 +210,8 @@ anything else using the card, then try again. The app never forces the card free
 in other programs is lost.
 
 **"The card has no free space to test."**
-Delete some files from the card, or tick *Delete all files on the card first*.
+The full test only uses free space. Use the quick test, which doesn't need any, or delete some files
+from the card, or tick *Delete all files on the card first*.
 
 **The app asks about a quick test that "was stopped before all of the card's original data was put back".**
 An earlier quick test did not finish putting the card's data back. Insert that same card and choose:
@@ -225,8 +239,8 @@ paper size to **A4** and save. The note itself isn't printed.
 ### Good to know
 
 - Test one card at a time. Only one copy of the app can be open at once.
-- Don't swap cards while the app is asking you to confirm. Card readers often give every card the
-  same ID, so the app can't always tell two similar cards apart.
+- Don't swap cards while the app is asking you to confirm. Card readers often report every card the
+  same way, so the app can't always tell two similar cards apart.
 - The app is made for SD/microSD cards and USB sticks, not hard drives or SSDs. It never lists your
   PC's main drive.
 
@@ -244,7 +258,7 @@ paper size to **A4** and save. The note itself isn't printed.
 | Security software | The quick test opens the volume directly (`\\.\X:`) and writes to it. Behaviour-based protection (ransomware protection, some antivirus) may block that. Prefer the full test; if the quick test is needed, allow the exe only from an administrator-only folder, and only while testing. Note that the one-file exe unpacks its Python runtime to `%TEMP%` on every run, so an exclusion by path protects the launcher but not those files; a signed or installed (one-folder) build would be better for anyone who trusts it permanently. |
 | Card connection | A device Windows reports as **removable** (`DRIVE_REMOVABLE`) with a drive letter. |
 | Card format | A readable file system (FAT32, exFAT or NTFS). Unformatted (RAW) or write-protected cards can't be tested. |
-| Space on the PC | About 50 MB for the app and its temporary files. The quick test also stores up to 256 MB of card data while it runs. |
+| Space on the PC | About 50 MB for the app and its temporary files, plus up to 256 MB of card data while a quick test runs. |
 | Memory and CPU | Any PC that runs Windows 10 or 11. The app uses under 100 MB of RAM. |
 
 Notes:
@@ -302,7 +316,7 @@ real capacity.
 |---|---|
 | Passed | Everything read back exactly as written |
 | Passed for the part tested | No errors, but the partition covers less than 90% of the device, so the rest wasn't tested |
-| Not genuine (fake capacity) | Storage works up to a point, then (almost) everything above it fails, or the card wraps around and overwrites its own start. In the quick test the failing part must start below 97% of the card: only the last few spots failing is a fault, not fake capacity |
+| Not genuine (fake capacity) | Storage works up to a point, then (almost) everything above it fails, or the card wraps around and overwrites its own start. In both tests the failing part must start below 97% of what was tested (the full test also needs at least 1% to fail): failures only in the last few percent are a fault, not fake capacity, and the report says so |
 | Faulty | Errors scattered across the card, or areas that can't be read |
 | Faulty (not saving data) | Nothing written was kept, not even at the start: the card has failed, usually by silently locking itself read-only |
 | Test incomplete | Cancelled or card disconnected (also before anything was checked), or an error after testing began; the report covers only what was actually checked |
@@ -317,7 +331,8 @@ normally works, and gives next steps by cause: security software (`blocked`), th
 (`in_use`), a removable-storage policy (`policy`), or anything else. Whenever original card data is
 still saved on the PC, the verdict box and the first next step say so, whatever the verdict. Error
 messages are shown in plain words, without Python's labels such as `[Errno 5]`, and text from the
-card (labels, file names) has control and invisible formatting characters removed.
+card (labels, file names) and the brand typed in have control and invisible formatting characters
+removed. Errors from deleting files on the card don't include the file's name.
 
 ### How the quick test keeps your data safe
 
@@ -344,7 +359,8 @@ card (labels, file names) has control and invisible formatting characters remove
   - The saved file must be unchanged (SHA-256), is opened so no other program can change it while
     in use, and its spots must be exactly the ones the quick test uses for a card of that size.
   - The card is looked for at its old drive letter, or, if exactly one other removable drive has
-    the same device serial and size, there. The drive must be removable, not one the app or Windows
+    the same device serial and size, there (a card with no device serial only at its old letter).
+    After locking, the device serial is checked again. The drive must be removable, not one the app or Windows
     uses, and have the same size. If the card's file system can still be read, its device serial and
     volume serial must match too.
   - Every spot is read first. A 4 KB block counts as the test's only if it is exactly what the test
@@ -420,6 +436,8 @@ published with every release. The unused `ssl` and `decimal` modules are left ou
 
 ### Development checks
 
+Run `build.ps1` first (it creates `.venv`), or use any Python 3 (developed with Python 3.15):
+
 ```powershell
 .\.venv\Scripts\python.exe -m tests.engine_smoke "$env:TEMP\fmt-engine"
 .\.venv\Scripts\python.exe -m tests.sample_reports "$env:TEMP\fmt-samples"
@@ -435,6 +453,7 @@ damaged, edited, old-format or mismatched backup to a card, or over data saved s
 
 ### Layout
 
+- `FlashMemoryTester.pyw`: the entry point that `build.ps1` packages
 - `flashtester/winio.py`: Windows API access (drives, unbuffered I/O, volume locking)
 - `flashtester/engine.py`: full and quick tests
 - `flashtester/report.py`: verdict logic and the HTML/PDF report
@@ -442,12 +461,15 @@ damaged, edited, old-format or mismatched backup to a card, or over data saved s
 - `tools/make_icon.py`: draws the app icon
 - `tools/notices-header.txt`: the start of `THIRD-PARTY-NOTICES.txt`
 - `tools/build-requirements.txt`: the build tools, pinned by hash
+- `assets/`: the icon
+- `tests/`: the simulated-card tests and sample reports
+- `LICENSE`: the MIT licence
 
 ## Licence
 
 Flash Memory Tester is free software under the [MIT License](LICENSE): you may use, copy, change
 and share it, as long as the copyright and licence notice stay with it. It comes with no warranty.
 
-The `.exe` also contains Python, Tcl/Tk, OpenSSL (libcrypto), a few small libraries and the PyInstaller bootloader (GPL
-with an exception that allows this use), each under its own licence; `THIRD-PARTY-NOTICES.txt`
-(published with every release) lists them with their licence texts.
+The `.exe` also contains Python, Tcl/Tk, OpenSSL (libcrypto), a few small libraries and the
+PyInstaller bootloader (GPL with an exception that allows this use), each under its own licence;
+`THIRD-PARTY-NOTICES.txt` (published with every release) lists them with their licence texts.

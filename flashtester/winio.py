@@ -73,7 +73,7 @@ class WinIOError(OSError):
 def clean_text(s: str) -> str:
     """Text from a card or typed by the user, safe to show: control and invisible formatting characters
     (which could make text display reversed or hidden) are dropped."""
-    return "".join(ch for ch in str(s) if unicodedata.category(ch) not in ("Cc", "Cf"))
+    return "".join(ch for ch in str(s) if unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Co", "Zl", "Zp"))
 
 
 def describe(e: BaseException) -> str:
