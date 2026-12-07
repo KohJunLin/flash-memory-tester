@@ -28,6 +28,13 @@ new photos and files look saved but are lost. This app finds out before you lose
   Free for Windows · nothing to install · first time, see <a href="#2-open-it">Open it</a> if Windows shows a warning
 </p>
 
+<p align="center">
+  <img src="assets/screenshot.png" width="720" alt="The Flash Memory Tester window during a full test of a fake 32 GB card. The map of the drive shows the first few sections working and the rest failing.">
+</p>
+<p align="center">
+  <em>A full test of a fake 32 GB card under way: green sections store data, red ones lose it.</em>
+</p>
+
 Version 1.1.4.
 
 ---
