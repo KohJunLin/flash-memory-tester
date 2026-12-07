@@ -21,7 +21,7 @@ if (-not (Test-Path assets\icon.ico)) {
 & $py -m PyInstaller --noconfirm --clean --onefile --windowed --noupx `
     --name FlashMemoryTester `
     --icon assets\icon.ico `
-    --add-data "assets;assets" `
+    --add-data "assets/icon.ico;assets" `
     --exclude-module ssl --exclude-module _ssl `
     --exclude-module decimal --exclude-module _decimal --exclude-module _pydecimal `
     FlashMemoryTester.pyw
