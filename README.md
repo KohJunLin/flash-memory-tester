@@ -142,6 +142,14 @@ you twice before it deletes anything. Deleted files do not go to the Recycle Bin
 The report has more detail: what was tested, a map of the drive, what the result means and the
 recommended next steps.
 
+<p align="center">
+  <a href="assets/report-page1.webp"><img src="assets/report-page1.webp" width="400" alt="Page 1 of a report on a fake 32 GB card: the verdict Not genuine, the capacity figures, what was tested and a map of the drive showing where storage fails."></a>
+  <a href="assets/report-page2.webp"><img src="assets/report-page2.webp" width="400" alt="Page 2 of the same report: what the result means, recommended next steps, technical details and how the test works."></a>
+</p>
+<p align="center">
+  <em>The report from a full test of a fake 32 GB card. Click a page to see it full size.</em>
+</p>
+
 ### Where are my reports?
 
 In your **Documents** folder, in **Flash Tester Reports**. Press **Open reports folder** in the app
