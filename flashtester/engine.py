@@ -1,7 +1,8 @@
 """Test engine. Two modes:
 
 * FullTest  - fills all free space with files of stamped data, then reads every
-              byte back. Exact, safe for existing files, slow.
+              byte back. Exact, safe for existing files, slow. Samples what it has
+              written along the way, and stops filling once much of it is gone.
 * QuickTest - as the signed-in user, locks the volume and tests ~256 spots
               spread over the whole card, saving and restoring the original data
               at each spot, plus a wrap-around probe. Fast, approximate.
@@ -44,6 +45,14 @@ FULL_CHUNK = 4 * 1024 * 1024
 FILE_SIZE = 1024 * 1024 * 1024
 PROBE_SIZE = 2 * FULL_CHUNK
 MAP_CELLS = 128
+# Full test: checks while the drive is being filled (see FullTest._check_so_far)
+CHECK_FIRST = 1024 * 1024 * 1024       # first check after this much data...
+CHECK_GROWTH = 1.25                    # ...then each time this much more has been written
+CHECK_GROWTH_LOSS = 1.1                # closer together once something is missing
+CHECK_SPOTS = 128                      # at most this many spots per check...
+CHECK_SIZE = 1024 * 1024               # ...of this size
+STOP_SHARE = 0.25                      # stop filling when at least this share is gone...
+STOP_BYTES = 1024 * 1024 * 1024        # ...and at least this much (a small bad patch must not end the test)
 
 Event = Callable[..., None]
 
@@ -101,6 +110,12 @@ class TestResult:
     existing_bytes: int = 0                    # full mode: space already used by files when the test began
     writes_ignored: bool = False               # the card returned unchanged content after being written
     unchanged_sectors: int = 0                 # failed sectors that still held their pre-test content
+    checks: int = 0                            # full mode: checks done while the drive was being filled
+    check_written: int = 0                     # last such check: bytes written by then, spots read, spots lost
+    check_spots: int = 0
+    check_lost: int = 0
+    stopped_early: bool = False                # much of the data was gone, so the rest wasn't filled
+    displaced: bool = False                    # data that had read back correctly vanished, oldest first
     tested_bytes: int = 0                      # bytes actually read back and checked
     good_bytes: int = 0
     bad_bytes: int = 0
@@ -441,11 +456,81 @@ class FullTest(_Base):
         self.emit("cell", index=0, status="bad")
         return True
 
+    def _check_so_far(self, files, off: int, pat: Pattern) -> bool:
+        """Look at evenly spread spots of everything written so far. A fake holds its data until its real
+        memory is full, so this shows the loss soon after that point instead of once the whole claimed size
+        has been written. Returns True if filling the rest is pointless: a large share is gone. The caller
+        then reads back everything written, so the verdict never rests on these spots alone."""
+        res = self.res
+        chunks, step = off // FULL_CHUNK, 1
+        while chunks > step * CHECK_SPOTS:
+            step *= 2                         # doubling keeps later checks on spots seen by earlier ones
+        n_sect = CHECK_SIZE // SECT
+        good, lost, unreadable = set(), set(), set()
+        self.emit("log", text="Checking that the data written so far is still there…")
+        buf = AlignedBuffer(CHECK_SIZE)
+        exp = None
+        try:
+            exp = AlignedBuffer(CHECK_SIZE)
+            for path, foff, fsize in files:
+                first = -(-foff // (step * FULL_CHUNK)) * step * FULL_CHUNK
+                spots = range(first, foff + fsize, step * FULL_CHUNK)
+                if not spots:
+                    continue
+                try:
+                    h = Handle(path, write=False)
+                except WinIOError as e:
+                    self.io_error(e)
+                    unreadable.update(spots)
+                    continue
+                try:
+                    for p in spots:
+                        if self.cancel.is_set():
+                            return False      # the writing loop stops next
+                        pat.fill(exp, p, CHECK_SIZE)
+                        want = bytes(exp.view)
+                        try:
+                            for attempt in range(2):          # a loss must show twice
+                                h.seek(p - foff)
+                                h.read(buf, CHECK_SIZE)
+                                got = bytes(buf.view)
+                                bad = 0 if got == want else sum(
+                                    got[s:s + SECT] != want[s:s + SECT] for s in range(0, CHECK_SIZE, SECT))
+                                if bad < n_sect / 2:          # a few bad blocks are a fault, not missing memory
+                                    good.add(p)
+                                    break
+                            else:
+                                lost.add(p)
+                        except WinIOError as e:
+                            self.io_error(e)
+                            unreadable.add(p)
+                finally:
+                    h.close()
+        finally:
+            buf.free()
+            if exp:
+                exp.free()
+        n, gone = len(good) + len(lost) + len(unreadable), len(lost) + len(unreadable)
+        res.checks += 1
+        res.check_written, res.check_spots, res.check_lost = off, n, gone
+        stop = gone >= STOP_SHARE * n and gone / n * off >= STOP_BYTES
+        if stop:
+            res.stopped_early = True
+            # Was it there before, and did the oldest data go first? Then the drive is making room for new
+            # data: its memory is full. Failing memory doesn't lose data in the order it was written.
+            oldest = sorted(good | lost | unreadable)[:len(lost)]
+            res.displaced = bool(good) and len(lost & self._seen_good) >= 4 and not unreadable and \
+                sum(p in lost for p in oldest) >= 0.9 * len(lost)
+        self._seen_good |= good
+        return stop
+
     def _write(self, total: int):
         res = self.res
         pat = Pattern(self.run_id, FULL_CHUNK)
         buf = AlignedBuffer(FULL_CHUNK)
         files, off, idx = [], 0, 0
+        self._seen_good: set[int] = set()
+        next_check = CHECK_FIRST
         self.phase("Writing test data", total)
         t0 = time.time()
         last_cell = -1
@@ -494,6 +579,11 @@ class FullTest(_Base):
                     files.append((path, off, pos))
                 off += pos
                 idx += 1
+                if not stop and next_check <= off < 0.9 * total:
+                    tc = time.time()
+                    stop = self._check_so_far(files, off, pat)
+                    t0 += time.time() - tc            # not part of the write speed
+                    next_check = off * (CHECK_GROWTH_LOSS if res.check_lost else CHECK_GROWTH)
         finally:
             buf.free()
         res.write_seconds = time.time() - t0

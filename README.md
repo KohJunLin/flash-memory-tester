@@ -108,7 +108,7 @@ mouse button and choose **Eject**, then remove it.
 
 | | Quick test | Full test |
 |---|---|---|
-| Time | Usually 1–5 minutes (under a minute on a fast drive, 10–15 minutes on a very slow one) | Long: about 10 minutes for a fast 16 GB drive, up to 2 hours for a slow 32 GB drive, many hours for 256 GB |
+| Time | Usually 1–5 minutes (under a minute on a fast drive, 10–15 minutes on a very slow one) | Long: about 10 minutes for a fast 16 GB drive, up to 2 hours for a slow 32 GB drive, many hours for 256 GB. Stops early once a fake has lost enough data |
 | What it checks | 256 spots spread over the drive | Every part of the free space |
 | Finds fake drives | Most of them | Yes, when the drive is empty |
 | Finds small faulty areas | Can miss them | Yes |
@@ -342,6 +342,14 @@ real capacity.
   test data, the drive is ignoring writes and the test stops within seconds.
 - Then fills the free space (minus a small safety margin of 4–64 MB) with files of stamped 4 KB
   blocks in `FlashTester-testdata`, and reads them all back.
+- While filling, it re-reads up to 128 samples of 1 MB, spread over everything written so far: after the
+  first 1 GB, then each time 25% more has been written (10% once something is missing). If at least a
+  quarter of the samples, standing for at least 1 GB, are gone on two reads, it stops filling. It then reads
+  back everything it wrote, so the verdict rests on a full check of that part, not on the samples. A fake
+  with 32 GB of real memory is usually caught after about 45 GB, whatever size it claims.
+- If the lost samples had read back correctly earlier and the oldest went first, the drive is dropping old
+  data to make room for new: also a fake, even though its first part doesn't work.
+- Stopping early can only show that a drive is bad. A genuine drive is always filled completely.
 - Catches wrap-around of any size.
 - Existing files are not touched, unless *Delete all files on the drive first* is ticked.
 
@@ -364,7 +372,7 @@ real capacity.
 |---|---|
 | Passed | Everything read back exactly as written |
 | Passed for the part tested | No errors, but the partition covers less than 90% of the device, so the rest wasn't tested |
-| Not genuine (fake capacity) | Storage works up to a point, then (almost) everything above it fails, or the drive wraps around and overwrites its own start. In both tests the failing part must start below 97% of what was tested (the full test also needs at least 1% to fail): failures only in the last few percent are a fault, not fake capacity, and the report says so |
+| Not genuine (fake capacity) | Storage works up to a point, then (almost) everything above it fails, or the drive wraps around and overwrites its own start, or (full test) it drops its oldest data as more is written. In both tests the failing part must start below 97% of what was tested (the full test also needs at least 1% to fail): failures only in the last few percent are a fault, not fake capacity, and the report says so |
 | Faulty | Errors that don't fit the fake pattern above, or areas that can't be read |
 | Passed, but possibly fake / Faulty, possibly fake | A quick test that passed or found faults, on a drive whose size is a multiple of 1,000 MiB or 1 GiB and 0–10% above a size drives are sold as (for example 32,000 MiB as "32 GB"). Also a faulty drive, in either test, that silently lost at least 25% of the data checked |
 | Faulty (not saving data) | Nothing written was kept, not even at the start: the drive has failed, usually by silently locking itself read-only |
@@ -459,11 +467,12 @@ removed. Errors from deleting files on the drive don't include the file's name.
   cards with a volume serial of 0000-0000, so a swapped card of the same size, format and label can't
   always be told apart.
 - **Very large or fast drives:** the full test is limited by the drive's write speed; a 256 GB drive can
-  take many hours.
+  take many hours. Only a drive that loses a lot of data finishes sooner.
 - **Quick test scope:** it samples the volume, so it can miss small faulty areas between spots, and it
   only covers the partition behind the drive letter. It writes at most 256 MB, so a fake that hands out
   its real memory as it is written to, or keeps only the newest data, can pass most or all spots. The
-  report warns when the drive's size is suspicious, but such a fake with an ordinary size can still pass.
+  report warns when the drive's size is suspicious, but such a fake with an ordinary size can still pass. No quick test
+  can rule these out: it would have to write more than the drive really holds. The full test does.
 - **Real-hardware testing so far:** the full test on a fake card, a failed read-only card and a genuine
   16 GB card (passed); the quick test on the genuine 16 GB card holding files (passed in about
   30 s, run both from Python and from the built exe; the whole card was bit-for-bit identical
@@ -497,7 +506,7 @@ Run `build.ps1` first (it creates `.venv`), or use any Python 3 (developed with 
 .\.venv\Scripts\python.exe -m tests.sample_reports "$env:TEMP\fmt-samples"
 ```
 
-`engine_smoke` runs both tests against simulated drives (healthy, fake, wrap-around, keeping only the newest data, unreadable spots,
+`engine_smoke` runs both tests against simulated drives (healthy, fake, wrap-around, keeping only the newest data, unreadable spots, fakes found part-way through a full test,
 write-protected, read-only, disconnected, cancelled, killed mid-test, already holding files, writes
 refused by security software at the start or part-way or by a removable-storage policy, links on the
 drive pointing at the PC, a drive swapped just before locking, errors with no message) and

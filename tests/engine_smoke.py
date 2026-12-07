@@ -119,6 +119,132 @@ def run_full(folder, behaviour, cancel_at=None, existing=0, wipe=False, swap=Fal
     return r, a, left
 
 
+def run_early(base, behaviour, capacity=0, total=8 * GiB, existing=0, cancel_at=None, zone=None):
+    """Full test on a large simulated drive. Only remembers which data each 4 MB piece holds, not the data.
+    behaviour: healthy | discard | newest | wrap | zone (a bad patch) | dead (nothing can be read back)
+    | dying (fine until 2 GiB is written, then nothing is readable)."""
+    folder = os.path.join(base, "early")
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    sim = make_sim_drive(folder, total, existing)
+    engine.winio.get_drive_info = lambda letter: sim
+    engine.winio.is_testable_removable = lambda letter: True
+    engine.winio.device_present = lambda letter: True
+    C = engine.FULL_CHUNK
+    held, probe = {}, {}                                  # physical piece -> position of the data in it
+    top = {"v": 0}
+
+    class Dev:
+        def __init__(self, path, write, create=False, share=0):
+            name = os.path.basename(path)
+            self.probe = not name[:4].isdigit()
+            self.base, self.pos = 0 if self.probe else int(name[:4]) * engine.FILE_SIZE, 0
+
+        def write(self, buf, n):
+            x = self.base + self.pos
+            self.pos += n
+            if self.probe:
+                probe[x] = bytes(buf.view[:n])
+                return
+            top["v"] = max(top["v"], x + n)
+            if behaviour == "discard" and x >= capacity or behaviour == "zone" and zone[0] <= x < zone[1]:
+                return
+            key = x % capacity if behaviour == "wrap" else x
+            held.pop(key, None)
+            held[key] = x
+            while behaviour == "newest" and len(held) * C > capacity:
+                del held[next(iter(held))]
+
+        def read(self, buf, n):
+            x = self.base + self.pos
+            self.pos += n
+            if self.probe:
+                buf.view[:n] = probe[x]
+                return
+            if behaviour == "dead" or behaviour == "dying" and top["v"] > 2 * GiB:
+                raise WinIOError(1117, "The request could not be performed because of an I/O device error")
+            src = held.get(x % capacity if behaviour == "wrap" else x)
+            if src is None:
+                buf.view[:n] = bytes(n)
+            else:
+                state["pat"].fill(buf, src, n)
+
+        def seek(self, offset):
+            self.pos = offset
+
+        def close(self):
+            pass
+
+    names = ("Handle", "FILE_SIZE", "CHECK_FIRST", "STOP_BYTES")
+    saved = [getattr(engine, k) for k in names]
+    engine.Handle, engine.FILE_SIZE, engine.CHECK_FIRST, engine.STOP_BYTES = Dev, 128 * MiB, 256 * MiB, 256 * MiB
+    cancel, state = threading.Event(), {}
+
+    def emit(kind, **d):
+        if cancel_at and kind == "progress" and d["done"] >= cancel_at:
+            cancel.set()
+    t = engine.FullTest(sim, emit, cancel)
+    state["pat"] = engine.Pattern(t.run_id, C)
+    try:
+        r = t.run()
+    finally:
+        for k, v in zip(names, saved):
+            setattr(engine, k, v)
+    a = report.analyse(r.to_dict(), None)
+    html = report.build_html(r.to_dict(), "Sim", 8)
+    return r, a, html, top["v"]
+
+
+def early_suite(base):
+    print("Full test: checks while filling")
+    G = GiB
+    r, a, html, wrote = run_early(base, "healthy")
+    check("healthy drive: filled completely, passes", a["label"] == "Passed" and not r.stopped_early and
+          wrote == r.planned_bytes == r.tested_bytes, f"{a['label']} {wrote}")
+    check("healthy drive: checked along the way, nothing lost", r.checks >= 5 and r.check_lost == 0, r.checks)
+
+    r, a, html, wrote = run_early(base, "discard", capacity=G)
+    check("fake (discards data): found early", a["kind"] == "fake" and r.stopped_early and wrote <= 1.6 * G,
+          f"{a['label']} {wrote / G:.2f}")
+    check("...real capacity still exact", a["usable"] == G, a["usable"])
+    check("...not called displaced; report says it stopped early", not r.displaced and "The test stopped early" in html)
+    check("...missing capacity is of the whole drive", a["failed"] > 6.9 * G, a["failed"])
+
+    r, a, html, wrote = run_early(base, "discard", capacity=G, existing=2 * G)
+    check("fake with files: capacity includes them", a["kind"] == "fake" and a["usable"] == 3 * G, a["usable"])
+
+    r, a, html, wrote = run_early(base, "newest", capacity=G)
+    check("fake keeping only the newest data: 'not genuine'", a["kind"] == "fake" and a["displaced"] and
+          wrote <= 1.6 * G, f"{a['label']} displaced={r.displaced} {wrote / G:.2f}")
+    check("...real capacity measured", a["usable"] == G, a["usable"])
+    check("...report explains it", "Older data disappeared" in html and "real storage ends here" not in html)
+
+    r, a, html, wrote = run_early(base, "newest", capacity=100 * MiB)
+    check("fake keeping only the newest 100 MB: found early, never a pass", a["kind"] in ("fake", "faulty") and
+          (a["kind"] == "fake" or a["maybe_fake"]) and r.stopped_early and wrote <= G, f"{a['label']} {wrote / G:.2f}")
+
+    r, a, html, wrote = run_early(base, "wrap", capacity=G)
+    check("wrap-around fake: found early, capacity exact", a["kind"] == "fake" and a["wrap"] and a["usable"] == G and
+          wrote <= 1.6 * G, f"{a['label']} {a.get('usable')} {wrote / G:.2f}")
+
+    r, a, html, wrote = run_early(base, "zone", zone=(G // 2, G // 2 + 200 * MiB))
+    check("genuine drive with a 200 MB bad patch: filled completely, 'faulty'", a["label"] == "Faulty" and
+          not r.stopped_early and wrote == r.planned_bytes and r.check_lost > 0, f"{a['label']} {wrote / G:.2f}")
+
+    r, a, html, wrote = run_early(base, "dead")
+    check("nothing readable: stops early, 'faulty', not fake", a["label"] == "Faulty" and r.stopped_early,
+          f"{a['label']} {r.stopped_early}")
+    r, a, html, wrote = run_early(base, "dying")
+    check("drive dies part-way: stops early, 'faulty', not fake", a["label"] == "Faulty" and r.stopped_early
+          and not r.displaced and wrote < 3 * G, f"{a['label']} {wrote / G:.2f}")
+
+    r, a, html, wrote = run_early(base, "healthy", cancel_at=2 * G)
+    check("cancelled while filling: says what was seen, no verdict", a["kind"] == "incomplete" and r.checks > 0 and
+          "a fake can hold that much" in html, a["kind"])
+    r, a, html, wrote = run_early(base, "healthy", total=200 * MiB)
+    check("small drive: no checks, passes", a["label"] == "Passed" and r.checks == 0, f"{a['label']} {r.checks}")
+
+
 def link_suite(base):
     print("Links on the card")
     folder = os.path.join(base, "full")
@@ -977,6 +1103,9 @@ if __name__ == "__main__":
                                                 "removable_writes_denied")}
     try:
         full_suite(work)
+        for k, v in originals.items():
+            setattr(winio, k, v)
+        early_suite(work)
         for k, v in originals.items():
             setattr(winio, k, v)
         link_suite(work)

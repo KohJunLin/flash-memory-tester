@@ -282,11 +282,12 @@ class App(tk.Tk):
             fast, slow = space / 30e6 + space / 60e6, space / 8e6 + space / 18e6
             msg = (f"Writes test data to all {'of the drive' if space == d.total else 'free space'} "
                    f"({winio.fmt_gb(space)}) and reads it all back. Expect roughly {fmt_time(fast)} to "
-                   f"{fmt_time(slow)}, depending on the drive’s speed. No administrator permission needed.")
+                   f"{fmt_time(slow)}, depending on the drive’s speed; most large fakes are found sooner.")
             if d.entries and not self.wipe.get():
                 msg += f" Only free space is tested; files already on the drive are kept."
         else:
-            msg = "Writes test data to all free space and reads it all back. Slow, but checks everything."
+            msg = "Writes test data to all free space and reads it all back. Slow, but checks everything. Most large " \
+                  "fakes are found sooner."
         self.full_hint.config(text=msg)
 
     # ------------------------------------------------------------ backups from interrupted quick tests

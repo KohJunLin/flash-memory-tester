@@ -71,6 +71,19 @@ def full_newest_only():
     return base(bad_bytes=lost, first_bad_offset=0, garbage_sectors=lost // 4096, cells=cells)
 
 
+def early(kind):
+    """The "2 TB" stick with 32 GB of real memory, caught part-way. kind: discard | newest"""
+    size, held, tested = 2_097_152_000_000, 32 * 10**9, 45 * 2**30
+    d = dict(DRIVE, disk_size=size, total=2_096_639_016_960, partition_length=2_097_135_222_784, filesystem="FAT32",
+             vendor="", product="Flash Disk 3.0")
+    cells = (["good", "good", "bad"] if kind == "discard" else ["bad", "good", "good"]) + ["untested"] * 125
+    return base(drive=d, finished="2026-12-04T15:40:00", tested_bytes=tested, planned_bytes=2_096_571_000_000,
+                bad_bytes=tested - held, first_bad_offset=held if kind == "discard" else 0,
+                garbage_sectors=(tested - held) // 4096, cells=cells, write_seconds=7300, read_seconds=2260,
+                write_speed=6.6e6, read_speed=21e6, read_speed_good=21.4e6, checks=20, check_written=tested,
+                check_spots=90, check_lost=30, stopped_early=True, displaced=kind == "newest")
+
+
 def full_wrap():
     """A 32 GB fake with 4 GiB of real memory that wraps around: only the last 4 GiB written survive."""
     period = 4 * 2**30
@@ -122,6 +135,8 @@ if __name__ == "__main__":
                                 ("quickmaybe", quick_maybe_fake(), "", None),
                                 ("quickpassmaybe", quick_maybe_fake(0), "", None),
                                 ("newestonly", full_newest_only(), "NoName Ultra", 32),
+                                ("early", early("discard"), "NoName 2TB", 2000),
+                                ("earlynewest", early("newest"), "NoName 2TB newest", 2000),
                                 ("wrap", full_wrap(), "NoName Ultra", 32),
                                 ("partial", partial_pass(), "Raspberry Pi card", 32),
                                 ("disconnected", disconnected(), "SanDisk Ultra", 32),
