@@ -481,7 +481,10 @@ removed. Errors from deleting files on the drive don't include the file's name.
 - **Real-hardware testing so far:** the full test on a fake card, a failed read-only card and a genuine
   16 GB card (passed); the quick test on the genuine 16 GB card holding files (passed in about
   30 s, run both from Python and from the built exe; the whole card was bit-for-bit identical
-  afterwards). The "could not run" report was produced for real when security software blocked the
+  afterwards). With 1.2.0, a fake 32 GB card with 4.25 GB of real memory: the full test stopped early and
+  gave the right capacity in about 15 minutes instead of 75, also run straight after another test, with
+  files on the card (all intact afterwards) and from the built exe; the quick test took about 90 s. Fakes
+  that keep only the newest data have been checked in simulation only. The "could not run" report was produced for real when security software blocked the
   quick test; the HTML fallback and the other error cases have been checked in simulation only.
 
 ### Command-line options
