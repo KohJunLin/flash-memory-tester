@@ -350,6 +350,11 @@ real capacity.
 - If the lost samples had read back correctly earlier and the oldest went first, the drive is dropping old
   data to make room for new: also a fake, even though its first part doesn't work.
 - Stopping early can only show that a drive is bad. A genuine drive is always filled completely.
+- Windows carries on writing where it last stopped, even after those files are deleted. After an earlier
+  test that can be past a fake's real memory, where nothing is kept. So the test first locks and dismounts
+  the drive for a moment, which makes Windows start from the beginning again. It then looks up where its
+  first file really went. If that isn't the start of the free space (for example because another program
+  was using the drive), it doesn't stop early and doesn't conclude that the drive ignores writes.
 - Catches wrap-around of any size.
 - Existing files are not touched, unless *Delete all files on the drive first* is ticked.
 

@@ -53,6 +53,7 @@ CHECK_SPOTS = 128                      # at most this many spots per check...
 CHECK_SIZE = 1024 * 1024               # ...of this size
 STOP_SHARE = 0.25                      # stop filling when at least this share is gone...
 STOP_BYTES = 1024 * 1024 * 1024        # ...and at least this much (a small bad patch must not end the test)
+START_SLACK = 64 * 1024 * 1024         # test data this close to the start of the free space counts as at the start
 
 Event = Callable[..., None]
 
@@ -120,6 +121,7 @@ class TestResult:
     good_bytes: int = 0
     bad_bytes: int = 0
     first_bad_offset: int | None = None
+    first_bad_place: int | None = None         # full mode: where on the drive that is, if Windows can tell
     last_good_before_bad: int | None = None    # quick mode: end of last good spot below first bad
     aliased_sectors: int = 0
     garbage_sectors: int = 0
@@ -343,6 +345,7 @@ class FullTest(_Base):
                 if self.wipe_first:
                     self.phase("Deleting existing files", 0)
                     wipe_drive(self.drive, self.emit)
+                self._reset_allocation()
                 self._own_dir = True             # from here on, the test folder is this run's to tidy up
                 _remove_any(self.dir)
                 os.mkdir(self.dir)               # fails if anything appeared there meanwhile
@@ -373,6 +376,10 @@ class FullTest(_Base):
                 return
             files = self._write(total)
             self._verify(files)
+            if res.stopped_early and not res.bad_bytes:
+                raise RuntimeError("Data that could not be read while the drive was being filled was fine when it was "
+                                   "read again, so the test has no clear result. The connection may be unreliable: "
+                                   "try another USB port or card reader and run the test again.")
         finally:
             for attempt in range(3 if self._own_dir else 0):
                 if attempt == 0:
@@ -386,6 +393,22 @@ class FullTest(_Base):
                                          f"({winio.describe(e)}). You can delete it yourself.")
                         break
                     time.sleep(1)
+
+    def _reset_allocation(self):
+        """Windows remembers where it last wrote to a drive and carries on from there, even after those files
+        are deleted. After an earlier test that can be past a fake's real memory, where nothing is kept. Taking
+        the drive offline for a moment makes Windows start from the beginning again. If another program is using
+        the drive this isn't possible; _at_start() then notices where the data went."""
+        try:
+            _LockedVolume(self.drive.letter, write=False).close()
+        except (WinIOError, RuntimeError):
+            pass                                 # a drive that has gone is noticed by the next step
+
+    def _at_start(self, path: str) -> bool:
+        """Did this first test file go to the start of the free space? The first free place can't be further in
+        than the space used by existing files."""
+        start = winio.file_place(path)
+        return start is not None and start <= self.res.existing_bytes + START_SLACK
 
     def _check_test_dir(self):
         """The test folder must be a real folder on the card, not a link to somewhere else."""
@@ -410,6 +433,7 @@ class FullTest(_Base):
         buf = AlignedBuffer(FULL_CHUNK)
         self.phase("Checking the drive saves data", 0)
         reads = []
+        at_start = False
         try:
             for attempt, rid in enumerate((self.run_id, self.run_id ^ 0x5A5A5A5A5A5A5A5A)):
                 pat = Pattern(rid, FULL_CHUNK)
@@ -424,6 +448,7 @@ class FullTest(_Base):
                             h.write(buf, FULL_CHUNK)
                     finally:
                         h.close()
+                    at_start = self._at_start(path)
                     h = Handle(path, write=False)
                     try:
                         for _ in range(0, PROBE_SIZE, FULL_CHUNK):
@@ -446,6 +471,8 @@ class FullTest(_Base):
         (first, exp1), (second, exp2) = reads
         if first != second or first == exp1 or second == exp2:
             return False                      # content changed with each write: not read-only
+        if not at_start:
+            return False                      # could be a fake's missing memory: let the main test find out
         sectors = PROBE_SIZE // SECT
         res.writes_ignored = True
         res.unchanged_sectors = sectors
@@ -481,29 +508,35 @@ class FullTest(_Base):
                     h = Handle(path, write=False)
                 except WinIOError as e:
                     self.io_error(e)
-                    unreadable.update(spots)
-                    continue
+                    try:
+                        h = Handle(path, write=False)
+                    except WinIOError as e2:
+                        self.io_error(e2)
+                        unreadable.update(spots)
+                        continue
                 try:
                     for p in spots:
                         if self.cancel.is_set():
                             return False      # the writing loop stops next
                         pat.fill(exp, p, CHECK_SIZE)
                         want = bytes(exp.view)
-                        try:
-                            for attempt in range(2):          # a loss must show twice
+                        outcome = None
+                        for attempt in range(2):              # a problem must show twice
+                            try:
                                 h.seek(p - foff)
                                 h.read(buf, CHECK_SIZE)
-                                got = bytes(buf.view)
-                                bad = 0 if got == want else sum(
-                                    got[s:s + SECT] != want[s:s + SECT] for s in range(0, CHECK_SIZE, SECT))
-                                if bad < n_sect / 2:          # a few bad blocks are a fault, not missing memory
-                                    good.add(p)
-                                    break
-                            else:
-                                lost.add(p)
-                        except WinIOError as e:
-                            self.io_error(e)
-                            unreadable.add(p)
+                            except WinIOError as e:
+                                self.io_error(e)
+                                outcome = unreadable
+                                continue
+                            got = bytes(buf.view)
+                            bad = 0 if got == want else sum(
+                                got[s:s + SECT] != want[s:s + SECT] for s in range(0, CHECK_SIZE, SECT))
+                            if bad < n_sect / 2:              # a few bad blocks are a fault, not missing memory
+                                outcome = good
+                                break
+                            outcome = lost
+                        outcome.add(p)
                 finally:
                     h.close()
         finally:
@@ -531,6 +564,7 @@ class FullTest(_Base):
         files, off, idx = [], 0, 0
         self._seen_good: set[int] = set()
         next_check = CHECK_FIRST
+        may_stop = None                       # only known once the first file is written
         self.phase("Writing test data", total)
         t0 = time.time()
         last_cell = -1
@@ -579,7 +613,13 @@ class FullTest(_Base):
                     files.append((path, off, pos))
                 off += pos
                 idx += 1
-                if not stop and next_check <= off < 0.9 * total:
+                if may_stop is None and files:
+                    may_stop = self._at_start(files[0][0])
+                    if not may_stop and total > CHECK_FIRST:
+                        res.notes.append("Windows did not start writing at the beginning of the free space, so the "
+                                         "test could not stop early. If it took long, unplug the drive, plug it in "
+                                         "again and close other programs using it before the next test.")
+                if may_stop and not stop and next_check <= off < 0.9 * total:
                     tc = time.time()
                     stop = self._check_so_far(files, off, pat)
                     t0 += time.time() - tc            # not part of the write speed
@@ -689,6 +729,10 @@ class FullTest(_Base):
             res.read_speed_good = good_bytes / good_time if good_time else 0
             res.alias_distances = [[d, c] for d, c in pat.aliases.most_common(10)]
             res.alias_period = alias_period(pat.aliases)
+            fb = res.first_bad_offset
+            for path, foff, fsize in files:
+                if fb is not None and foff <= fb < foff + fsize:
+                    res.first_bad_place = winio.file_place(path, fb - foff)
 
 
 # ------------------------------------------------------------------ quick test
@@ -851,8 +895,8 @@ def discard_backup(meta: dict) -> None:
 class _LockedVolume:
     """Exclusive, unbuffered access to a removable volume through its drive letter."""
 
-    def __init__(self, letter: str):
-        self.h = Handle(f"\\\\.\\{letter}:", write=True,
+    def __init__(self, letter: str, write: bool = True):
+        self.h = Handle(f"\\\\.\\{letter}:", write=write,
                         share=winio.FILE_SHARE_READ | winio.FILE_SHARE_WRITE)
         try:
             try:

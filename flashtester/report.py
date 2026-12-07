@@ -126,7 +126,7 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
     a["displaced"] = bool(r.get("displaced")) and bad > 0 and not a["wrap"]
     a["not_saving"] = (nothing_kept or r.get("writes_ignored", False)) and not a["wrap"] and not a["displaced"]
     # If existing files fill a fake card's real memory, its free space fails the same way.
-    a["could_be_full_fake"] = a["not_saving"] and existing > 0.25 * (d.get("total") or 1)
+    a["could_be_full_fake"] = a["not_saving"] and existing > min(0.25 * (d.get("total") or 1), GB)
 
     if r.get("fatal_error") and not tested and not r.get("disconnected"):
         a.update(kind="error", label="Test could not run")
@@ -171,7 +171,10 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
                 fake = fake and bad - unread >= 0.5 * bad
         # Test positions start at the free space, so add the space existing files occupy (approximate:
         # file systems don't always put free space after the files).
-        a["usable"] = existing + fb if fake else max(tested - bad, 0)
+        # Where Windows can tell where the first lost data was, that is the end of the real memory.
+        place = r.get("first_bad_place")
+        end = place if fb is not None and place is not None and fb <= place <= space else existing + (fb or 0)
+        a["usable"] = end if fake else max(tested - bad, 0)
         a["usable_text"] = (f"≈ {gb(a['usable'], 1)}" if a["has_existing"] else gb(a["usable"]))
         a["failed"] = bad
         if a["displaced"]:
@@ -354,6 +357,9 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
             summ = ("None of the test data written to the drive was kept, not even at the start of the space tested. "
                     "A fake-capacity drive normally stores its first few gigabytes correctly, so this points to a drive "
                     "that has failed and stopped saving data, often by locking itself read-only.")
+        if a["could_be_full_fake"]:
+            summ += (" It could also be a fake whose real memory is already full of the files on it: see <i>What was "
+                     "found</i>.")
     elif kind == "faulty":
         what = f"{r['bad_samples']} of {n} spots checked" if quick else f"{size(r['bad_bytes'])} of the {gb(tested)} tested"
         head = f"Faulty. {what} could not hold data reliably."
@@ -506,7 +512,9 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     span_bytes = (d.get("partition_length") or d.get("total")) if quick else planned
     if (kind == "fake" or (kind == "incomplete" and a.get("fake_so_far"))) and a.get("usable") and span_bytes \
             and not a["displaced"]:
-        frac = (a["usable"] - a["existing"]) / span_bytes
+        frac = (a["usable"] if quick or a["wrap"] else r["first_bad_offset"]) / span_bytes
+        if a["wrap"]:
+            frac -= a["existing"] / span_bytes
         left = min(max(frac * 100 - 0.4, 0), 70)
         # Too close to the start label: drop the marker to a second line.
         low = left < (16 if a["has_existing"] else 10)
@@ -567,8 +575,8 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                  f"{gb(a['usable'])} was still there at the end. Samples of the lost data had been read back correctly "
                  "earlier in the test, before newer data was written.")
     elif kind == "fake" and not quick and a["has_existing"]:
-        f.append(f"<b>Existing files take up the first {gb(a['existing'])} or so</b> and were not tested. The test "
-                 f"data stored correctly for the next {gb(r['first_bad_offset'])}, so real storage ends at about "
+        f.append(f"<b>Existing files take up {gb(a['existing'])}</b> and were not tested. In the free space, the "
+                 f"first {gb(r['first_bad_offset'])} of test data was stored correctly. Real storage ends at about "
                  f"{gb(a['usable'], 1)} from the start of the drive.")
     elif kind == "fake" and not quick:
         f.append(f"<b>The first {gb(a['usable'])} works.</b> Every block in this area read back exactly as written.")

@@ -69,6 +69,7 @@ def run_full(folder, behaviour, cancel_at=None, existing=0, wipe=False, swap=Fal
     engine.winio.is_testable_removable = lambda letter: True
     engine.winio.device_present = lambda letter: not gone["v"]
     engine.FILE_SIZE = 64 * MiB
+    engine.winio.file_place = lambda path, offset=0: existing
     real_handle = winio.Handle
     state = {}
 
@@ -119,10 +120,12 @@ def run_full(folder, behaviour, cancel_at=None, existing=0, wipe=False, swap=Fal
     return r, a, left
 
 
-def run_early(base, behaviour, capacity=0, total=8 * GiB, existing=0, cancel_at=None, zone=None):
+def run_early(base, behaviour, capacity=0, total=8 * GiB, existing=0, cancel_at=None, zone=None, cursor=0,
+              in_use=False, glitch=0, files_beyond=False):
     """Full test on a large simulated drive. Only remembers which data each 4 MB piece holds, not the data.
     behaviour: healthy | discard | newest | wrap | zone (a bad patch) | dead (nothing can be read back)
-    | dying (fine until 2 GiB is written, then nothing is readable)."""
+    | dying (fine until 2 GiB is written, then nothing is readable).
+    cursor: Windows carries on writing from here, unless the drive can be taken offline first (in_use: it can't)."""
     folder = os.path.join(base, "early")
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder)
@@ -133,6 +136,16 @@ def run_early(base, behaviour, capacity=0, total=8 * GiB, existing=0, cancel_at=
     C = engine.FULL_CHUNK
     held, probe = {}, {}                                  # physical piece -> position of the data in it
     top = {"v": 0}
+    where, seen = {"v": cursor}, {}
+
+    def lock(letter, write=True):
+        if in_use:
+            raise engine.CardInUse()
+        where["v"] = 0
+        return type("V", (), {"close": lambda self: None})()
+
+    def place(x):                                         # position in the test data -> place on the drive
+        return (x + where["v"]) % (total - total % C)
 
     class Dev:
         def __init__(self, path, write, create=False, share=0):
@@ -147,7 +160,7 @@ def run_early(base, behaviour, capacity=0, total=8 * GiB, existing=0, cancel_at=
                 probe[x] = bytes(buf.view[:n])
                 return
             top["v"] = max(top["v"], x + n)
-            if behaviour == "discard" and x >= capacity or behaviour == "zone" and zone[0] <= x < zone[1]:
+            if behaviour == "discard" and place(x) >= capacity or behaviour == "zone" and zone[0] <= x < zone[1]:
                 return
             key = x % capacity if behaviour == "wrap" else x
             held.pop(key, None)
@@ -159,8 +172,13 @@ def run_early(base, behaviour, capacity=0, total=8 * GiB, existing=0, cancel_at=
             x = self.base + self.pos
             self.pos += n
             if self.probe:
-                buf.view[:n] = probe[x]
+                lost = behaviour == "discard" and place(x) >= capacity
+                buf.view[:n] = bytes(n) if lost else probe[x]
                 return
+            if glitch and n == engine.CHECK_SIZE:
+                seen[x] = seen.get(x, 0) + 1
+                if seen[x] % 3 and seen[x] % 3 <= glitch:   # this many failures in a row, then fine
+                    raise WinIOError(1117, "The request could not be performed because of an I/O device error")
             if behaviour == "dead" or behaviour == "dying" and top["v"] > 2 * GiB:
                 raise WinIOError(1117, "The request could not be performed because of an I/O device error")
             src = held.get(x % capacity if behaviour == "wrap" else x)
@@ -175,8 +193,13 @@ def run_early(base, behaviour, capacity=0, total=8 * GiB, existing=0, cancel_at=
         def close(self):
             pass
 
-    names = ("Handle", "FILE_SIZE", "CHECK_FIRST", "STOP_BYTES")
+    names = ("Handle", "FILE_SIZE", "CHECK_FIRST", "STOP_BYTES", "_LockedVolume")
     saved = [getattr(engine, k) for k in names]
+    saved_place = winio.file_place
+    engine._LockedVolume = lock
+    # files_beyond: the existing files are past the real memory, so the test data starts at 0
+    winio.file_place = lambda path, offset=0: (Dev(path, False).base + offset + where["v"]
+                                               + (0 if files_beyond else existing))
     engine.Handle, engine.FILE_SIZE, engine.CHECK_FIRST, engine.STOP_BYTES = Dev, 128 * MiB, 256 * MiB, 256 * MiB
     cancel, state = threading.Event(), {}
 
@@ -188,6 +211,7 @@ def run_early(base, behaviour, capacity=0, total=8 * GiB, existing=0, cancel_at=
     try:
         r = t.run()
     finally:
+        winio.file_place = saved_place
         for k, v in zip(names, saved):
             setattr(engine, k, v)
     a = report.analyse(r.to_dict(), None)
@@ -212,6 +236,10 @@ def early_suite(base):
 
     r, a, html, wrote = run_early(base, "discard", capacity=G, existing=2 * G)
     check("fake with files: capacity includes them", a["kind"] == "fake" and a["usable"] == 3 * G, a["usable"])
+
+    r, a, html, wrote = run_early(base, "discard", capacity=G, existing=2 * G, files_beyond=True)
+    check("fake with its files beyond the real memory: they aren't counted (seen on a real card)",
+          a["kind"] == "fake" and a["usable"] == G, a["usable"])
 
     r, a, html, wrote = run_early(base, "newest", capacity=G)
     check("fake keeping only the newest data: 'not genuine'", a["kind"] == "fake" and a["displaced"] and
@@ -241,6 +269,25 @@ def early_suite(base):
     r, a, html, wrote = run_early(base, "healthy", cancel_at=2 * G)
     check("cancelled while filling: says what was seen, no verdict", a["kind"] == "incomplete" and r.checks > 0 and
           "a fake can hold that much" in html, a["kind"])
+    r, a, html, wrote = run_early(base, "healthy", glitch=1)
+    check("single read hiccups during the checks: ignored, passes", a["label"] == "Passed" and r.check_lost == 0,
+          f"{a['label']} {r.check_lost}")
+    r, a, html, wrote = run_early(base, "healthy", glitch=2)
+    check("checks can't read, but the data is fine afterwards: no verdict", a["kind"] == "incomplete" and
+          "no clear result" in html, f"{a['label']}")
+
+    # Seen on a real fake: a second test in a row began in the missing part, and was called "not saving data".
+    r, a, html, wrote = run_early(base, "discard", capacity=G, cursor=2 * G)
+    check("second test in a row: starts from the beginning again, 'not genuine'", a["kind"] == "fake" and
+          a["usable"] == G and r.stopped_early, f"{a['label']} {a.get('usable')}")
+    r, a, html, wrote = run_early(base, "discard", capacity=G, cursor=2 * G, in_use=True)
+    check("...drive in use, so it can't: no early stop, not called 'not saving'", a["kind"] in ("fake", "faulty") and
+          (a["kind"] == "fake" or a["maybe_fake"]) and not r.stopped_early and not r.writes_ignored and
+          wrote == r.planned_bytes, f"{a['label']} {r.stopped_early} {r.writes_ignored}")
+    check("...and the report says why it took long", "could not stop early" in html)
+    r, a, html, wrote = run_early(base, "healthy", cursor=2 * G, in_use=True)
+    check("genuine drive in use: still passes", a["label"] == "Passed", a["label"])
+
     r, a, html, wrote = run_early(base, "healthy", total=200 * MiB)
     check("small drive: no checks, passes", a["label"] == "Passed" and r.checks == 0, f"{a['label']} {r.checks}")
 
@@ -1089,6 +1136,12 @@ def report_suite():
     few = dict(base, drive=whole, bad_bytes=MiB, first_bad_offset=5 * MiB, garbage_sectors=256)
     check("a few scattered errors: plain 'faulty'", report.analyse(few, None)["label"] == "Faulty")
     check("unreadable card isn't called possibly fake", report.analyse(unreadable, None)["label"] == "Faulty")
+    big = dict(whole, total=2_096_639_016_960, disk_size=2_097_152_000_000, partition_length=2_097_135_222_784)
+    full_fake = dict(base, drive=big, existing_bytes=100 * 10**9, bad_bytes=GiB, good_bytes=0, first_bad_offset=0,
+                     garbage_sectors=GiB // 4096, cells=["bad"] + ["untested"] * 127, stopped_early=True)
+    a = report.analyse(full_fake, None)
+    check("large fake already full of files: 'not saving', says it could be a fake", a["kind"] == "not_saving" and
+          "could also be a fake" in report.build_html(full_fake), a["label"])
     wrap_files = dict(base, drive=whole, existing_bytes=GiB, alias_period=2 * GiB, aliased_sectors=1000,
                       tested_bytes=8 * GiB, bad_bytes=7 * GiB, first_bad_offset=GiB, cells=["bad"] * 128)
     a = report.analyse(wrap_files, None)
@@ -1100,7 +1153,7 @@ if __name__ == "__main__":
     os.makedirs(work, exist_ok=True)
     originals = {k: getattr(winio, k) for k in ("get_drive_info", "device_present", "is_testable_removable",
                                                 "app_drive_letters", "app_data_folder", "list_removable_drives",
-                                                "removable_writes_denied")}
+                                                "removable_writes_denied", "file_place")}
     try:
         full_suite(work)
         for k, v in originals.items():

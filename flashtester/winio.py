@@ -45,6 +45,7 @@ FSCTL_LOCK_VOLUME = 0x00090018
 FSCTL_UNLOCK_VOLUME = 0x0009001C
 FSCTL_DISMOUNT_VOLUME = 0x00090020
 FSCTL_ALLOW_EXTENDED_DASD_IO = 0x00090083
+FSCTL_GET_RETRIEVAL_POINTERS = 0x00090073
 
 INVALID_HANDLE = ctypes.c_void_p(-1).value
 
@@ -168,6 +169,34 @@ def _query_handle(path: str):
     obj = Handle.__new__(Handle)
     obj.h, obj.path = h, path
     return obj
+
+
+def file_place(path: str, offset: int = 0) -> int | None:
+    """Where on its volume a byte of a file is stored, in bytes from the start of the file area. None if unknown."""
+    spc, bps, free, total = (wt.DWORD() for _ in range(4))
+    root = os.path.splitdrive(os.path.abspath(path))[0] + "\\"
+    if not k32.GetDiskFreeSpaceW(ctypes.c_wchar_p(root), ctypes.byref(spc), ctypes.byref(bps), ctypes.byref(free),
+                                 ctypes.byref(total)):
+        return None
+    h = _query_handle(path)
+    if h is None:
+        return None
+    try:
+        raw = h.ioctl(FSCTL_GET_RETRIEVAL_POINTERS, 65536, struct.pack("<q", 0))
+    except WinIOError:
+        return None
+    finally:
+        h.close()
+    cluster = spc.value * bps.value
+    if len(raw) < 32 or not cluster:
+        return None
+    count, _, vcn = struct.unpack_from("<IIq", raw)
+    for i in range(min(count, (len(raw) - 16) // 16)):      # each piece: where the next one begins, where this one is
+        next_vcn, lcn = struct.unpack_from("<qq", raw, 16 + i * 16)
+        if vcn * cluster <= offset < next_vcn * cluster:
+            return lcn * cluster + offset - vcn * cluster if lcn >= 0 else None
+        vcn = next_vcn
+    return None
 
 
 # ---------------------------------------------------------------- drives
