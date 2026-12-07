@@ -50,6 +50,27 @@ def full_faulty():
     return base(bad_bytes=3 * 4096 * 17, first_bad_offset=2_400_000_000, garbage_sectors=51, cells=cells)
 
 
+def quick_maybe_fake(bad=2):
+    """A real "2 TB" stick: 2,000,000 MiB, two of the first spots failed. bad=0: the same stick passing."""
+    n = 256
+    size = 2_097_152_000_000
+    d = dict(DRIVE, disk_size=size, total=2_096_639_016_960, partition_length=2_097_135_222_784, filesystem="FAT32",
+             vendor="", product="Flash Disk 3.0")
+    return base(mode="quick", drive=d, finished="2026-12-04T13:03:00", tested_bytes=n * 2**20, samples=n,
+                checked_samples=n, sample_size=2**20, bad_samples=bad, bad_bytes=2031616 if bad else 0,
+                first_bad_offset=2**20 if bad else None, last_good_before_bad=0 if bad else None,
+                garbage_sectors=496 if bad else 0, cells=["bad"] * bad + ["good"] * (n - bad),
+                write_seconds=40, read_seconds=13, write_speed=6.6e6, read_speed=21e6, read_speed_good=21.4e6)
+
+
+def full_newest_only():
+    """A fake that keeps only the newest 4 GB written, without wrap-around stamps."""
+    tested = 33478934528
+    lost = tested - 4 * 2**30
+    cells = ["bad" if (i + 1) * tested / 128 <= lost else "good" for i in range(128)]
+    return base(bad_bytes=lost, first_bad_offset=0, garbage_sectors=lost // 4096, cells=cells)
+
+
 def full_wrap():
     """A 32 GB fake with 4 GiB of real memory that wraps around: only the last 4 GiB written survive."""
     period = 4 * 2**30
@@ -98,6 +119,9 @@ if __name__ == "__main__":
                                 ("pass", full_pass(), "SanDisk Ultra", 32),
                                 ("quickfake", quick_fake(), "Kingston Canvas Select Plus", 32),
                                 ("faulty", full_faulty(), "", None),
+                                ("quickmaybe", quick_maybe_fake(), "", None),
+                                ("quickpassmaybe", quick_maybe_fake(0), "", None),
+                                ("newestonly", full_newest_only(), "NoName Ultra", 32),
                                 ("wrap", full_wrap(), "NoName Ultra", 32),
                                 ("partial", partial_pass(), "Raspberry Pi card", 32),
                                 ("disconnected", disconnected(), "SanDisk Ultra", 32),

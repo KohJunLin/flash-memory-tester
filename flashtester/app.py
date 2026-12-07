@@ -161,7 +161,7 @@ class App(tk.Tk):
                                         state="normal" if QUICK_TEST_ENABLED else "disabled")
         self.quick_rb.pack(anchor="w")
         ttk.Label(outer, text="Checks 256 spots spread over the whole drive, from start to end, and puts the "
-                              "original data back. Spots fake capacity reliably. Files on the drive are kept."
+                              "original data back. Finds most fakes; a full test is surer. Files on the drive are kept."
                   if QUICK_TEST_ENABLED else
                   "Turned off while it is being made safer. Use the full test, which checks every byte.",
                   style="Hint.TLabel", wraplength=740).pack(anchor="w", padx=(22, 0))
@@ -582,7 +582,13 @@ class App(tk.Tk):
                     "incomplete": ("Stopped: the drive was disconnected during the test." if result.disconnected else
                                    "Test incomplete: see the report for what was checked."),
                     "error": "The test could not run (the reason is shown in a message box and in the report)."}[kind]
-            self.verdict_lbl.config(text=text, foreground=VERDICT_COLORS[kind])
+            color = VERDICT_COLORS[kind]
+            if analysis.get("maybe_fake"):
+                if kind == "pass":
+                    text, color = "No problems found, but the drive could still be a fake: see the report.", "#b7791f"
+                else:
+                    text = "Faulty, and possibly a fake: see the report."
+            self.verdict_lbl.config(text=text, foreground=color)
             if kind == "error" and result.fatal_error:
                 messagebox.showwarning(APP_NAME, f"The test could not run.\n\n{result.fatal_error}")
         if getattr(result, "backup_kept", False):

@@ -218,6 +218,7 @@ class SimVolume:
         self.deny_after_writes = None
         self.kill_after_writes = None
         self.flaky = None                    # (after_n_writes, position, "garble" | "ignore")
+        self.keep_newest = None              # a fake that holds only this many of the sectors written last
         self.reads = 0
         self.closed = 0
 
@@ -270,7 +271,10 @@ class SimVolume:
         data = bytes(buf.view[:n])
         for k, s in enumerate(range(pos // 4096, (pos + n) // 4096)):
             if not self.beyond(s):
+                self.store.pop(self.phys(s), None)               # re-added last: the newest
                 self.store[self.phys(s)] = data[k * 4096:(k + 1) * 4096]
+        while self.keep_newest and len(self.store) > self.keep_newest:
+            del self.store[next(iter(self.store))]
 
     def alive(self):
         return not self.gone
@@ -282,7 +286,7 @@ class SimVolume:
         return [p for p, v in self.store.items() if v != self.original(p)]
 
 
-def run_quick(base, dev, cancel_phase=None, keep_folder=False):
+def run_quick(base, dev, cancel_phase=None, keep_folder=False, disk_size=None):
     folder = os.path.join(base, "appdata")
     if not keep_folder:
         shutil.rmtree(folder, ignore_errors=True)
@@ -296,7 +300,7 @@ def run_quick(base, dev, cancel_phase=None, keep_folder=False):
     engine._LockedVolume = lambda letter: dev
     engine.QUICK_SAMPLE_SIZE = 64 * 1024
     drive = winio.DriveInfo(letter="Z", label="SIM", filesystem="exFAT", total=dev.length, free=dev.length,
-                            disk_size=dev.length + MiB, partition_length=dev.length, serial="SIM")
+                            disk_size=disk_size or dev.length + MiB, partition_length=dev.length, serial="SIM")
     engine.winio.get_drive_info = lambda letter: None if dev.gone else drive
     cancel = threading.Event()
 
@@ -328,6 +332,25 @@ def quick_suite(base):
     check("real area restored", not dev.damaged_sectors(), len(dev.damaged_sectors()))
     check("fake: no backup left behind", pend == [], len(pend))
     check("fake is not mistaken for read-only", not r.writes_ignored, r.unchanged_sectors)
+
+    # A "2 TB" fake that holds only the newest data: the first spots written are gone by the time they are
+    # checked, and the rest pass. Seen on a real stick, which was called faulty with a capacity that "looks real".
+    big = 2_097_152_000_000
+    dev = SimVolume(big - 16 * MiB)
+    dev.keep_newest = 254 * 16
+    r, a, pend = run_quick(base, dev, disk_size=big)
+    html = report.build_html(r.to_dict())
+    check("fake keeping only the newest data: 2 of 256 spots fail", r.bad_samples == 2 and r.cells[0] == "bad",
+          f"{r.bad_samples} {r.cells[:4]}")
+    check("...'faulty, possibly fake'", a["kind"] == "faulty" and a["maybe_fake"] and
+          a["label"] == "Faulty, possibly fake", a["label"])
+    check("...the report doesn't vouch for the capacity", "may also be a fake" in html and "looks real" not in html
+          and "2,000,000 MiB" in html)
+    dev = SimVolume(big - 16 * MiB)
+    r, a, pend = run_quick(base, dev, disk_size=big)
+    html = report.build_html(r.to_dict())
+    check("all spots pass but the size is suspicious: warned", a["kind"] == "pass" and a["maybe_fake"] and
+          "could still be a fake" in html and "can be used normally" not in html, a["label"])
 
     dev = SimVolume(L, "readonly")
     r, a, pend = run_quick(base, dev)
@@ -925,6 +948,21 @@ def report_suite():
     k = report.analyse(unreadable, None)["kind"]
     check("unreadable card: 'faulty', not 'not saving'", k == "faulty", k)
     report.build_html(unreadable)
+    for n, want in [(33_554_432_000, True), (2_097_152_000_000, True), (64 * GiB, True), (1024 * GiB, True),
+                    (15_728_640_000, False), (31_457_280_000, False), (31_914_983_424, False),
+                    (2_000_398_934_016, False), (0, False)]:
+        check(f"size {n:,}: {'suspicious' if want else 'ordinary'}", report.suspicious_size(n) == want)
+    round_full = dict(base, drive=dict(whole, disk_size=33_554_432_000, partition_length=33_549_156_352))
+    a = report.analyse(round_full, None)
+    check("full test passed: a round size alone isn't held against it", a["label"] == "Passed", a["label"])
+    newest = dict(base, drive=whole, tested_bytes=32 * GiB, bad_bytes=28 * GiB, first_bad_offset=0,
+                  garbage_sectors=28 * GiB // 4096, cells=["bad"] * 112 + ["good"] * 16)
+    a = report.analyse(newest, None)
+    check("full test, only the newest data kept: 'faulty, possibly fake'", a["label"] == "Faulty, possibly fake", a["label"])
+    report.build_html(newest)
+    few = dict(base, drive=whole, bad_bytes=MiB, first_bad_offset=5 * MiB, garbage_sectors=256)
+    check("a few scattered errors: plain 'faulty'", report.analyse(few, None)["label"] == "Faulty")
+    check("unreadable card isn't called possibly fake", report.analyse(unreadable, None)["label"] == "Faulty")
     wrap_files = dict(base, drive=whole, existing_bytes=GiB, alias_period=2 * GiB, aliased_sectors=1000,
                       tested_bytes=8 * GiB, bad_bytes=7 * GiB, first_bad_offset=GiB, cells=["bad"] * 128)
     a = report.analyse(wrap_files, None)

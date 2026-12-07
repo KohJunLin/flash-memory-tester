@@ -110,13 +110,13 @@ mouse button and choose **Eject**, then remove it.
 |---|---|---|
 | Time | Usually 1–5 minutes (under a minute on a fast drive, 10–15 minutes on a very slow one) | Long: about 10 minutes for a fast 16 GB drive, up to 2 hours for a slow 32 GB drive, many hours for 256 GB |
 | What it checks | 256 spots spread over the drive | Every part of the free space |
-| Finds fake drives | Yes, reliably | Yes |
+| Finds fake drives | Most of them | Yes, when the drive is empty |
 | Finds small faulty areas | Can miss them | Yes |
 | Your files | Kept | Kept, unless you tick *Delete all files on the drive first* |
 
-**Start with the quick test.** It answers the main question, "is this card or USB drive fake?", in minutes.
-If it passes and you want to be completely sure, or you plan to store important photos on the drive,
-run the full test as well.
+**Start with the quick test.** It catches most fakes in minutes. A few fakes can pass it, because they
+only start losing data once their small real memory is full. If you want to be sure, or you plan to store
+important photos on the drive, run the full test as well.
 
 The full test only checks the drive's **free space**. To check the whole drive, copy your files off
 first, then tick **Delete all files on the drive first, so the whole drive is tested**. The app asks
@@ -128,8 +128,10 @@ you twice before it deletes anything. Deleted files do not go to the Recycle Bin
 |---|---|---|
 | **Passed** | The drive works across all the space tested. | Use it normally. Keep backups of important files, as with any storage. After a quick test, run a full test if you want complete certainty. |
 | **Passed for the part tested** | The part Windows can reach works, but Windows can only reach part of the drive (less than 90%). A fake drive could still pass like this. | Back up the drive using the device it came from (camera, Raspberry Pi), since Windows can't read the hidden part. Then erase it with the free *SD Card Formatter* app from the SD Association so the whole card is usable, and test again. |
+| **Passed, but possibly fake** | The spots checked work, but the drive reports a round size often seen on fakes, and some fakes pass a quick test. | Copy important files off. Then run a full test with *Delete all files on the drive first* ticked to find out. |
 | **Not genuine (fake capacity)** | The drive holds much less than it claims. The report says roughly how much really works. | Stop using it for anything you want to keep. Ask the seller for a refund and report the listing. Keep the report, packaging and proof of purchase as evidence. |
-| **Faulty** | The size is real, but parts of the drive do not store data reliably. | Copy important files off and check they open. Stop using the drive. Ask for a warranty replacement. |
+| **Faulty** | Parts of the drive do not store data reliably. | Copy important files off and check they open. Stop using the drive. Ask for a warranty replacement. |
+| **Faulty, possibly fake** | Parts of the drive do not store data reliably, and there are signs it may hold less than it claims: a suspicious size, or a large share of the test data lost. | Copy important files off and check they open. Stop using the drive and ask for a refund. If you want to know for sure, run a full test once your files are safe. |
 | **Faulty (not saving data)** | The drive no longer saves anything new. It has usually locked itself read-only because it is worn out or broken. | Copy your files off now, while they can still be read. The drive can't be repaired. Ask for a warranty replacement. |
 | **Test incomplete** / **Stopped** | The test was cancelled, the drive was disconnected, or something interrupted it. The report covers only what was checked. | Run the test again and let it finish. If the drive keeps disconnecting, try another USB port or reader. A drive that keeps dropping out can itself be faulty or fake. |
 | **The test could not run** | Nothing was tested. A message box gives the reason. The report says "Nothing was tested" and gives next steps for that reason. | Follow the report's next steps, or see *Problems and fixes* below. |
@@ -167,7 +169,9 @@ The **Raw data** folder next to them holds the same results in a technical forma
 - **Full test:** your files stay on the drive. The test only uses free space and deletes its test folder
   at the end. The only exception is if you tick *Delete all files on the drive first*.
 - Even so, if the drive holds the only copy of something important, **copy it to your PC first**. A
-  fake or faulty drive can lose files on its own, test or no test.
+  fake or faulty drive can lose files on its own, and on some fakes anything written to the drive,
+  including a test, can push out files already there.
+- **Files already missing?** Recover what you can before you test the drive.
 
 ### Problems and fixes
 
@@ -361,7 +365,8 @@ real capacity.
 | Passed | Everything read back exactly as written |
 | Passed for the part tested | No errors, but the partition covers less than 90% of the device, so the rest wasn't tested |
 | Not genuine (fake capacity) | Storage works up to a point, then (almost) everything above it fails, or the drive wraps around and overwrites its own start. In both tests the failing part must start below 97% of what was tested (the full test also needs at least 1% to fail): failures only in the last few percent are a fault, not fake capacity, and the report says so |
-| Faulty | Errors scattered across the drive, or areas that can't be read |
+| Faulty | Errors that don't fit the fake pattern above, or areas that can't be read |
+| Passed, but possibly fake / Faulty, possibly fake | A quick test that passed or found faults, on a drive whose size is a multiple of 1,000 MiB or 1 GiB and 0–10% above a size drives are sold as (for example 32,000 MiB as "32 GB"). Also a faulty drive, in either test, that silently lost at least 25% of the data checked |
 | Faulty (not saving data) | Nothing written was kept, not even at the start: the drive has failed, usually by silently locking itself read-only |
 | Test incomplete | Cancelled or drive disconnected (also before anything was checked), or an error after testing began; the report covers only what was actually checked |
 | Test could not run | An error stopped the test before anything was checked. A run that didn't finish, wasn't cancelled and didn't lose the drive always counts as an error, even if the error had no message |
@@ -456,7 +461,9 @@ removed. Errors from deleting files on the drive don't include the file's name.
 - **Very large or fast drives:** the full test is limited by the drive's write speed; a 256 GB drive can
   take many hours.
 - **Quick test scope:** it samples the volume, so it can miss small faulty areas between spots, and it
-  only covers the partition behind the drive letter.
+  only covers the partition behind the drive letter. It writes at most 256 MB, so a fake that hands out
+  its real memory as it is written to, or keeps only the newest data, can pass most or all spots. The
+  report warns when the drive's size is suspicious, but such a fake with an ordinary size can still pass.
 - **Real-hardware testing so far:** the full test on a fake card, a failed read-only card and a genuine
   16 GB card (passed); the quick test on the genuine 16 GB card holding files (passed in about
   30 s, run both from Python and from the built exe; the whole card was bit-for-bit identical
@@ -490,7 +497,7 @@ Run `build.ps1` first (it creates `.venv`), or use any Python 3 (developed with 
 .\.venv\Scripts\python.exe -m tests.sample_reports "$env:TEMP\fmt-samples"
 ```
 
-`engine_smoke` runs both tests against simulated drives (healthy, fake, wrap-around, unreadable spots,
+`engine_smoke` runs both tests against simulated drives (healthy, fake, wrap-around, keeping only the newest data, unreadable spots,
 write-protected, read-only, disconnected, cancelled, killed mid-test, already holding files, writes
 refused by security software at the start or part-way or by a removable-storage policy, links on the
 drive pointing at the PC, a drive swapped just before locking, errors with no message) and
