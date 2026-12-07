@@ -35,7 +35,7 @@ new photos and files look saved but are lost. This app finds out before you lose
   <em>A full test of a fake 32 GB card under way: green sections store data, red ones lose it.</em>
 </p>
 
-Version 1.1.4.
+Version 1.1.5.
 
 ---
 
