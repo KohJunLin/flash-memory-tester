@@ -211,12 +211,12 @@ can't show how Windows or a real controller behaves: D5, D10 and D15 were all fo
 | Tested for real | Result |
 |---|---|
 | Fake 32 GB card, 4.25 GB real, discarding (1.2.0) | Both tests: not genuine, right capacity. Full test also straight after another, with files on the card, and from the built exe |
-| The same fake 32 GB card, empty (code after 1.2.1, run from Python, not from a built exe) | Quick test: not genuine, about 4.3 GB, in 2.5 minutes. The first 4.2 GB, checked in full, was bit-for-bit identical afterwards, and no saved data was left over. Full test: stopped early, not genuine, 4.24 GB, in 16.5 minutes, test files removed |
-| Genuine 16 GB card, empty (code after 1.2.1, run from Python, not from a built exe) | Quick test: passed in 43 s, reading every spot twice, and the whole card was bit-for-bit identical afterwards. Full test: passed in 7 minutes, filled completely, no errors or retries, test files removed |
+| The same fake 32 GB card, empty (1.2.2, from Python and from the built exe) | Quick test: not genuine, about 4.3 GB, in 2.5 minutes. No saved data was left over. The first 4.2 GB, checked in full, was bit-for-bit identical afterwards. Full test: stopped early, not genuine, 4.24 GB, in 16.5 minutes, test files removed |
+| Genuine 16 GB card, empty (1.2.2, from Python and from the built exe) | Quick test: passed in under a minute, reading every spot twice, and the whole card was bit-for-bit identical afterwards. Full test: passed in 7 minutes, filled completely, no errors or retries, test files removed |
 | Genuine 16 GB card, empty (1.2.1, from the built exe) | Full test: passed in 7 minutes, filled completely, no errors. Quick test: passed in under a minute, and the whole card was bit-for-bit identical afterwards |
 | Genuine 16 GB card (before 1.2.0) | Both tests passed. After the quick test the whole card was bit-for-bit identical |
 | Failed 8 GB card, silently read-only (before 1.2.0) | Full test: detected |
-| Security software blocking the quick test | Stopped with nothing changed, and the report said why |
+| Security software blocking the quick test (also with the built 1.2.2 exe) | Stopped without changing anything, and the report said why. With 1.2.2, the last-opened date of a Windows system file differed afterwards, in a part the test doesn't write to; Windows had most likely updated it |
 
 **Not yet tested on real hardware:**
 

@@ -571,9 +571,9 @@ removed. Errors from deleting files on the drive don't include the file's name.
   gave the right capacity in about 15 minutes instead of 75, also run straight after another test, with
   files on the card (all intact afterwards) and from the built exe; the quick test took about 90 s.
   With 1.2.1, the built exe passed the genuine 16 GB card in both tests: the full test filled it completely in
-  7 minutes, and the card was bit-for-bit identical after the quick test. The code changed since then gave the same
-  results on that card, run from Python. It also caught the fake 32 GB card again: the quick test took 2.5 minutes, and the
-  first 4.2 GB, which really stores data, was bit-for-bit identical afterwards; the full test stopped early and gave the
+  7 minutes, and the card was bit-for-bit identical after the quick test. With 1.2.2, the
+  built exe gave the same results on that card. It also caught the fake 32 GB card again: the quick test took 2.5 minutes and
+  left the first 4.2 GB, which really stores data, as it was; the full test stopped early and gave the
   right capacity in 16.5 minutes. How it handles errors, retries and drives that fail part-way has been
   checked in simulation only. Fakes
   that keep only the newest data have been checked in simulation only. The "could not run" report was produced for real when security software blocked the
