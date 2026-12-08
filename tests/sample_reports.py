@@ -3,7 +3,7 @@ so the report layout can be checked without a card. Usage:
     python -m tests.sample_reports <output folder>"""
 import sys
 
-from flashtester import report
+from flashtester import engine, report
 
 DRIVE = {"letter": "E", "label": "", "filesystem": "exFAT", "total": 33549156352, "free": 33548861440,
          "disk_number": 2, "disk_size": 33554432000, "partition_offset": 16384, "vendor": "Generic",
@@ -167,6 +167,52 @@ def fake_mostly_full():
                 garbage_sectors=(tested - fb) // 4096, cells=cells)
 
 
+def write_stop():
+    """The drive stopped accepting data part-way; everything before that reads back correctly."""
+    d = dict(DRIVE, disk_size=31914983424, total=31910789120)
+    return base(drive=d, tested_bytes=12_000_000_000, planned_bytes=31_840_000_000, write_errors=1,
+                cells=["good"] * 48 + ["untested"] * 80,
+                notes=["Write error at 12.00 GB: The request could not be performed because of an I/O device error"])
+
+
+def quick_locked():
+    """The drive made itself write-protected during a quick test."""
+    return dict(quick_pass(), write_errors=1, backup_kept=True, tested_bytes=100 * 2**20, checked_samples=100,
+                planned_bytes=256 * 2**20, cells=["good"] * 100 + ["untested"] * 156,
+                notes=["Some of the drive's original data could not be put back. It is saved on this PC, and the app offers to put "
+                       "it back (also the next time it starts). Don't use the drive until then.",
+                       "The drive made itself write-protected during the test. Drives do that when they fail. (On a full-size SD "
+                       "card, also check the small lock switch.)", "100 spot(s) could not be written back."])
+
+
+def unsteady():
+    """A few spots that read differently each time."""
+    cells = ["good"] * 256
+    cells[40] = cells[41] = cells[90] = "bad"
+    return dict(quick_pass(), bad_samples=3, unsteady_samples=3, bad_bytes=3 * 2**20, garbage_sectors=768, cells=cells)
+
+
+def nearly_full():
+    """Nearly full drive: everything in the last part of the little free space is lost."""
+    tested, fb = 1_000_000_000, 800_000_000
+    d = dict(DRIVE, disk_size=31914983424, total=31910789120, partition_length=31910789120)
+    return base(drive=d, tested_bytes=tested, planned_bytes=tested, existing_bytes=30_800_000_000, bad_bytes=tested - fb,
+                first_bad_offset=fb, garbage_sectors=(tested - fb) // 4096, cells=["good"] * 102 + ["bad"] * 26)
+
+
+def stopped(error, tested=12_000_000_000):
+    """Something other than the drive ended the full test."""
+    d = dict(DRIVE, disk_size=31914983424, total=31910789120)
+    return base(drive=d, completed=False, tested_bytes=tested, planned_bytes=31_840_000_000, fatal_error=str(error),
+                error_kind=error.error_kind, cells=["good"] * 48 + ["untested"] * 80 if tested else [])
+
+
+def wrap_with_files():
+    """A wrap-around fake that held files: they have probably been overwritten."""
+    r = full_wrap()
+    return dict(r, existing_bytes=1_500_000_000, drive=dict(r["drive"], total=r["tested_bytes"] + 1_500_000_000 + 64 * 2**20))
+
+
 if __name__ == "__main__":
     out = sys.argv[1]
     for name, r, brand, cap in [("fake", full_fake(), "Kingston Canvas Select Plus", 32),
@@ -187,6 +233,17 @@ if __name__ == "__main__":
                                 ("quickpass", quick_pass(), "Quick pass", 32),
                                 ("errors", errors_from_half(), "Errors half", 32),
                                 ("longnotes", fake_long_notes(), "Long notes", 32),
-                                ("mostlyfull", fake_mostly_full(), "Mostly full", 32)]:
+                                ("mostlyfull", fake_mostly_full(), "Mostly full", 32),
+                                ("smaller", full_pass(), "Smaller than label", 64),
+                                ("smallerpartial", partial_pass(), "Smaller partial", 64),
+                                ("writestop", write_stop(), "Write stop", 32),
+                                ("blocked", stopped(engine.FullTestBlocked()), "Blocked", 32),
+                                ("blockedatonce", stopped(engine.FullTestBlocked(), 0), "Blocked at once", 32),
+                                ("inuse", stopped(engine.TestFilesInUse()), "In use", 32),
+                                ("spacetaken", stopped(engine.SpaceTaken(12 * 10**9, 31_840_000_000)), "Space taken", 32),
+                                ("wrapfiles", wrap_with_files(), "Wrap files", 32),
+                                ("quicklocked", quick_locked(), "Quick locked", 32),
+                                ("unsteady", unsteady(), "Unsteady", 32),
+                                ("nearlyfull", nearly_full(), "Nearly full", 32)]:
         path, a = report.save_report(r, brand, cap, folder=out)
         print(name, a["kind"], path)

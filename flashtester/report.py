@@ -97,14 +97,23 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
     part_len = d.get("partition_length")
     a = {"reported": reported, "claimed": claimed_gb * GB if claimed_gb else None,
          "round_size": bool(reported) and (reported % (1000 * 2**20) == 0 or reported % 2**30 == 0),
-         "part_len": part_len,
-         # the drive letter covers only part of the device: the rest went untested
-         "partial": bool(d.get("disk_size") and part_len and part_len < 0.9 * d["disk_size"])}
+         }
     tested, bad, fb = r["tested_bytes"], r["bad_bytes"], r["first_bad_offset"]
     quick = r["mode"] == "quick"
+    # The drive letter covers only part of the device: the rest went untested. The full test writes files, so it
+    # can't reach further than the file system, which can be smaller than its partition.
+    reach = min(part_len, d.get("total") or part_len) if part_len and not quick else part_len
+    a["partial"] = bool(d.get("disk_size") and reach and reach < 0.9 * d["disk_size"])
+    a["part_len"] = reach if a["partial"] else part_len
     period = r.get("alias_period")
     space = part_len or d.get("total") or reported
     a["wrap"] = bool(period) and r.get("aliased_sectors", 0) > 0 and period < space * 0.97
+    if not quick and a["wrap"] and tested - bad > 1.02 * period:
+        # More survived than such a fake could hold: a few misplaced blocks, not wrap-around. (The quick test checks
+        # this on the drive itself.) But distances are counted in test data, and existing files lying in between make
+        # them shorter. Then much must be lost, and most of what was lost replaced by data from elsewhere.
+        a["wrap"] = tested - bad <= 1.02 * (period + r.get("existing_bytes", 0)) and bad >= 0.25 * tested and             r["aliased_sectors"] * 4096 >= 0.5 * bad
+        period = tested - bad
     # Full test: files already on the card come before the free space that was tested.
     existing = 0 if quick else r.get("existing_bytes", 0)
     a["existing"] = existing
@@ -114,20 +123,25 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
     # Only areas that could actually be read back count: a card that can't be read at all is faulty,
     # not "not saving".
     if quick:
-        compared = r.get("checked_samples", 0) - r.get("read_errors", 0)
-        nothing_kept = compared >= 2 and r["bad_samples"] - r.get("read_errors", 0) >= compared
+        skipped = r.get("read_errors", 0) + r.get("unsteady_samples", 0)        # nothing was written there, or it can't be read
+        compared = r.get("checked_samples", 0) - skipped
+        nothing_kept = compared >= 2 and r["bad_samples"] - skipped >= compared
     else:
         unread = r.get("read_errors", 0) * 4 * 2**20          # full test: read errors are counted per 4 MiB chunk
         compared = tested - unread
-        nothing_kept = compared > 0 and bad - unread >= 0.99 * compared and (fb or 0) == 0
+        # (if the test data didn't go to the start, a fake's working part may not have been tested)
+        nothing_kept = compared > 0 and bad - unread >= 0.99 * compared and (fb or 0) == 0 and r.get("at_start", True)
     # Full test that stopped filling the drive because much of the data written so far was gone.
     early = a["early"] = bool(r.get("stopped_early"))
     # Data that had been stored correctly vanished as more was written, oldest first.
-    a["displaced"] = bool(r.get("displaced")) and bad > 0 and not a["wrap"]
+    a["displaced"] = not quick and bool(r.get("displaced")) and bad > 0 and unread <= 0.5 * bad and not a["wrap"]
+    # Full test that ended before all the free space was filled, without having found much missing.
+    a["short"] = not quick and not early and not r.get("writes_ignored") and tested < (r.get("planned_bytes") or 0)
     a["not_saving"] = (nothing_kept or r.get("writes_ignored", False)) and not a["wrap"] and not a["displaced"]
     # If existing files fill a fake card's real memory, its free space fails the same way.
     a["could_be_full_fake"] = a["not_saving"] and existing > min(0.25 * (d.get("total") or 1), GB)
 
+    a["claimed_mismatch"] = a["write_stop"] = False
     if r.get("fatal_error") and not tested and not r.get("disconnected"):
         a.update(kind="error", label="Test could not run")
         return a
@@ -135,6 +149,7 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
     # The pattern of a fake (everything fails from one point on), but with errors reported by the drive instead of
     # data silently lost. Failing drives do that and fakes usually don't, so it isn't enough to say "not genuine".
     a["errors_from"] = None
+    a["few_tested"] = False
     fake = False
     if quick:
         cells = r["cells"]
@@ -144,7 +159,9 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
             # Fakes lose a large share of the card. Only the last few spots failing is wear or a fault.
             fake = r["bad_samples"] >= 2 and sum(c != "good" for c in after) >= 0.9 * len(after) and idx > 0 \
                 and idx < 0.97 * len(cells)
-            if fake and not a["wrap"] and max(r.get("read_errors", 0), r["write_errors"]) > 0.5 * r["bad_samples"]:
+            # (results saved before 1.2.2 don't have error_samples)
+            errors = max(r.get("error_samples", 0), r.get("read_errors", 0), r["write_errors"])
+            if fake and not a["wrap"] and errors > 0.5 * r["bad_samples"]:
                 fake, a["errors_from"] = False, fb
             a["first_bad_index"] = idx
             a["end_only"] = idx >= 0.97 * len(cells)
@@ -170,8 +187,13 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
         if fb is not None and tested:
             tail = tested - fb
             # A fake stores its first part correctly, so failures must start after a working area.
-            fake = bad >= 0.9 * tail and bad >= 0.01 * tested and 0 < fb < 0.97 * tested
-            a["end_only"] = fb >= 0.97 * tested and not early
+            # Nor is it a fake if only a few percent of the drive is lost, however little free space was tested.
+            small = tail < 0.03 * space and not early
+            fake = bad >= 0.9 * tail and bad >= 0.01 * tested and 0 < fb < 0.97 * tested and not small
+            tail_lost = small and bad >= 0.9 * tail and fb > 0
+            # With so little free space, a fake couldn't have lost more either.
+            a["few_tested"] = tail_lost and fb < 0.97 * tested and tested < 0.25 * space and unread <= 0.5 * bad
+            a["end_only"] = not early and (fb >= 0.97 * tested or tail_lost) and not a["few_tested"]
         # Test positions start at the free space, so add the space existing files occupy (approximate:
         # file systems don't always put free space after the files).
         # Where Windows can tell where the first lost data was, that is the end of the real memory.
@@ -201,6 +223,8 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
         a.update(kind="fake", label="Not genuine (fake capacity)")
     elif bad or r["write_errors"] or r["read_errors"] or early:
         a.update(kind="faulty", label="Faulty")
+    elif a["short"]:
+        a.update(kind="incomplete", label="Test incomplete", fake_so_far=False, bad_so_far=False, nothing_checked=tested == 0)
     elif a["partial"]:
         a.update(kind="partial_pass", label="Passed for the part tested")
     else:
@@ -211,14 +235,19 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
     # loses a large share that needn't be at the end. Neither proves a fake, so the verdict only warns.
     a["odd_size"] = quick and suspicious_size(reported)
     if quick:
-        a["big_loss"] = compared > 0 and r["bad_samples"] - r.get("read_errors", 0) >= 0.25 * compared
+        a["big_loss"] = compared > 0 and r["bad_samples"] - skipped >= 0.25 * compared
     else:
         a["big_loss"] = compared > 0 and bad - unread >= 0.25 * compared
-    a["maybe_fake"] = (a["kind"] == "faulty" and (a["odd_size"] or a["big_loss"] or a["errors_from"] is not None)) or \
+    a["maybe_fake"] = (a["kind"] == "faulty" and (a["odd_size"] or a["big_loss"] or a["few_tested"] or
+                                                a["errors_from"] is not None)) or \
                       (a["kind"] == "pass" and a["odd_size"])
     if a["maybe_fake"]:
         a["label"] = "Faulty, possibly fake" if a["kind"] == "faulty" else "Passed, but possibly fake"
-    a["claimed_mismatch"] = bool(a["claimed"]) and reported < a["claimed"] * 0.85
+    # All that was written reads back, but the drive then refused to take more.
+    a["write_stop"] = a["kind"] == "faulty" and r["write_errors"] > 0 and not bad and not r.get("read_errors")
+    a["claimed_mismatch"] = bool(a["claimed"]) and 0 < reported < a["claimed"] * 0.85
+    if a["claimed_mismatch"] and a["kind"] == "pass" and not a["maybe_fake"]:
+        a["label"] = "Passed, but smaller than its label"
     return a
 
 
@@ -302,6 +331,20 @@ footer { position:absolute; left:18mm; right:18mm; bottom:9mm; display:flex; jus
 """
 
 
+def _stopped_steps(error_kind: str | None) -> list[str] | None:
+    """Next steps when something other than the drive ended a full test."""
+    return {
+        "blocked_full": ["<b>Look in your security software</b> for a message about this app. It may have blocked the app "
+                         "from writing to the drive.",
+                         "<b>Or run the full test on another computer.</b> This result says nothing about the drive."],
+        "files_in_use": ["<b>Close programs that may be reading the drive</b>, such as backup, photo or search programs, or "
+                         "wait until a virus scan has finished. Then run the test again."],
+        "space_taken": ["<b>Run the test again, and save nothing to the drive meanwhile.</b>",
+                        "<b>If it happens again</b>, copy your files off the drive, format it in Windows (this erases it) and "
+                        "test it again."],
+    }.get(error_kind or "")
+
+
 def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str:
     r = _normalise(r)
     brand = winio.clean_text(brand)
@@ -316,6 +359,9 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     card = esc(brand) if brand else "Unbranded or unknown drive"
     claimed_s = f"{claimed_gb:g} GB" if claimed_gb else "Not given"
     n = r.get("samples", 0)
+
+    planned = r.get("planned_bytes") or tested
+    small = (f"The label says {claimed_s}, but the drive itself reports only {gb(reported)}" if a["claimed_mismatch"] else "")
 
     # ---------- verdict box
     vclass = {"pass": "v-good", "fake": "v-bad", "faulty": "v-bad", "not_saving": "v-bad"}.get(kind, "v-warn")
@@ -340,7 +386,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         head = f"No problems found, but only {gb(part)} of the {gb(reported)} device was tested."
         summ = ("This drive letter covers only part of the device. The rest is another partition or unformatted "
                 "space that Windows can’t reach through it, so it was not tested, and a fake drive could still "
-                "pass a test of this part. To test the whole drive, back up its files, reformat it as a single "
+                "pass a test of this part. Nor can any pass prove that a drive is genuine. To test the whole drive, back up its files, reformat it as a single "
                 "partition and test it again.")
     elif kind == "fake":
         dg = 1 if quick else 2
@@ -377,20 +423,39 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     elif kind == "faulty":
         what = f"{r['bad_samples']} of {n} spots checked" if quick else f"{size(r['bad_bytes'])} of the {gb(tested)} tested"
         head = f"Faulty. {what} could not hold data reliably."
+        if a["write_stop"]:
+            head = ("Faulty. The drive stopped accepting data during the test." if quick else
+                    f"Faulty. The drive stopped accepting data after {gb(tested)}." if tested else
+                    "Faulty. The drive did not accept any test data.")
         if a["maybe_fake"]:
             why = (f"almost everything from about {gb(a['errors_from'], 1)} onwards failed" if a["errors_from"] is not None else
                    f"the size it reports, {gb(reported)}, is a round figure often seen on fakes" if a["odd_size"] else
+                   "everything in the free space failed from one point on" if a["few_tested"] and not a["big_loss"] else
                    "it silently lost a large share of the test data")
             summ = (f"This drive may also be a fake that holds much less than it claims: {why}. "
                     + ("But the drive reported errors there, and fakes usually lose data without any error, so a failing "
                        "drive is more likely. " if a["errors_from"] is not None else
                        "This quick test can’t settle it, because some fakes pass most of a quick test. " if quick else
+                       "But files take up most of the drive, so only a few percent of the drive is affected as far as this test "
+                       "can tell, and failing memory can do that too. " if a["few_tested"] and not a["big_loss"] else
                        "Failing memory can do this too, so it isn’t proof. ")
                     + "Either way, files on this drive may be damaged or lost.")
-        elif a.get("end_only"):
-            summ = ("The errors are only in the last few percent of the drive. A capacity fake loses a much larger "
-                    "share, so this points to worn or faulty memory near the end of the drive rather than a fake. "
-                    "Data stored there may be corrupted.")
+        elif a["write_stop"] and quick:
+            summ = (f"The {r['checked_samples']} spots that were checked held their test data, but the drive then refused to "
+                    "be written to. Failing drives do this.")
+        elif a["write_stop"]:
+            summ = (("Everything written before that was read back correctly. " if tested else "")
+                    + "The drive then refused more data, so the test could not go on "
+                      f"and the other {gb(max(planned - tested, 0))} of free space was not tested. Failing drives do this. A "
+                      "fake that reports errors when its real memory is full could do it too, so this test can’t tell which "
+                      "it is.")
+        elif a.get("end_only") and not a["short"]:
+            summ = ("The errors are only at the end of what was tested, in a few percent of the drive. A capacity fake "
+                    "loses a much larger share, so this points to worn or faulty memory rather than a fake. Data stored "
+                    "there may be corrupted.")
+        elif a["short"]:
+            summ = ("The test ended before all the free space was filled, so this covers only part of the drive (see "
+                    "<i>What was found</i>). Data stored on this drive may be corrupted.")
         else:
             summ = ("The errors are not in one block at the end of the drive, as they are on most capacity fakes. "
                     "This points to failing or poor-quality memory. Data stored on this drive may be corrupted.")
@@ -419,6 +484,9 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         summ = esc(r.get("fatal_error") or "Unknown error.")
     if kind == "incomplete" and r.get("fatal_error"):
         summ += f" Reason: {esc(r['fatal_error'])}"
+    if small and kind in ("pass", "partial_pass"):
+        vclass = "v-warn"
+        summ += f" <b>{small}</b>, so it can’t hold what the label promises."
     verdict_label = a["label"]
 
     # ---------- stat tiles
@@ -454,25 +522,29 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         elif kind == "incomplete" or a["early"]:
             works_k = works_k.replace("Capacity that works", "Checked and working")
             fails_k = fails_k.replace("Capacity that fails", "Checked and failing")
+    if a["write_stop"] and not quick:
+        works_k, fails, fails_k = "Written and read back correctly", gb(max(planned - tested, 0)), "Not tested: writing failed"
     good_cls = "good" if works not in ("n/a", "—") and kind != "error" else ""
     bad_cls = "bad" if kind in ("fake", "faulty", "not_saving") else ""
     if kind == "not_saving":
         good_cls = ""
 
     # ---------- what was tested
-    planned = r.get("planned_bytes") or tested
-    existing_txt = (f"; {gb(a['existing'])} was already taken by files on the drive, which were not touched or tested"
+    existing_txt = (f"; {gb(a['existing'])} was already taken by files on the drive, which the app did not change or test"
                     if a["has_existing"] else "")
     if kind == "not_saving" and ignored and not quick:
         covered = (f"a small test file was written twice with different data and read back each time. The test "
                    f"then stopped early, because the drive had kept neither and filling it would not change the "
                    f"result (the drive has {gb(planned)} of free space{existing_txt})")
     elif a["early"] and kind != "incomplete":
-        covered = (f"{gb(tested)} was written and checked. The test then stopped early, because much of that data was "
-                   f"already gone and filling the rest would not change the result (the drive has {gb(planned)} of free "
+        covered = (f"{gb(tested)} was written and checked. The test then stopped early, because many samples of that "
+                   f"data could not be read back correctly and filling the rest would not change the result (the drive has {gb(planned)} of free "
                    f"space{existing_txt})")
     elif kind == "incomplete":
         covered = f"{gb(tested)} was checked before the test stopped, out of {gb(planned)} planned"
+    elif a["short"]:
+        covered = (f"{gb(tested)} was written and checked before the test had to stop, out of {gb(planned)} of free "
+                   f"space{existing_txt}")
     elif tested > 0.97 * (d.get("total") or 1):
         covered = f"{gb(tested)} was written and checked, which is all of the drive except a small amount kept free for its file system"
     else:
@@ -487,15 +559,16 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
   given above. It was going to {what}.</p>"""
     elif quick:
         tested_html = f"""
-  <p>The quick test checked {n} evenly spaced spots across the whole drive, from the very start to the very
-  end. At each spot it first saved the drive’s existing data, wrote 1 MB of test data, read it back to check it,
+  <p>{f'The quick test stopped after checking {checked} of {n} spots spread evenly over the drive.' if checked < n else
+      f'The quick test checked {n} evenly spaced spots across the whole drive, from the very start to the very end.'} At each spot it first saved the drive’s existing data, wrote 1 MB of test data, read it back to check it,
   and then put the original data back. Each 4 KB block of test data carried a unique marker recording exactly
   where it was written, which helps
   tell real storage from storage that only pretends to exist.</p>
   <ul>
-    {f"<li><b>Only part of the drive covered:</b> this drive letter covers {gb(a['part_len'])} of the {gb(reported)} device; the spots are spread over that part.</li>" if a['partial'] else
+    {f"<li><b>Only part of the drive covered:</b> the test ended before the other spots were checked.</li>" if checked < n else
+     f"<li><b>Only part of the drive covered:</b> this drive letter covers {gb(a['part_len'])} of the {gb(reported)} device; the spots are spread over that part.</li>" if a['partial'] else
      f"<li><b>Whole drive covered:</b> the spots are spread over the full {gb(d.get('partition_length') or d.get('total'))} the drive reports, about one every {gb((d.get('partition_length') or d.get('total') or 0) / max(n, 1), 2)}.</li>"}
-    <li><b>Wrap-around check:</b> addresses where data from higher up would reappear on a common type of fake were also read.</li>
+    {'' if r.get('cancelled') or r.get('disconnected') or r.get('fatal_error') else '<li><b>Wrap-around check:</b> addresses where data from higher up would reappear on a common type of fake were also read.</li>'}
     <li><b>No shortcuts:</b> the drive was accessed directly, bypassing the computer’s memory cache.</li>
     <li><b>Duration:</b> {duration(r)}, including saving and restoring the original data.</li>
   </ul>"""
@@ -503,7 +576,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         intro = ("The test first checks that the drive saves data at all, then fills the drive’s free space with test "
                  "data and reads every byte back to check that the drive stored it correctly." if ignored else
                  "The test fills the drive’s free space with test data. Along the way, it checks that what it has "
-                 "written so far is still there. When it stops writing, it reads every byte back." if a["early"] else
+                 "written so far is still there. When it stops writing, it reads every byte back." if a["early"] or a["short"] or kind == "incomplete" else
                  "The test filled the drive’s free space with test data, then read every byte back to check that the "
                  "drive had stored it correctly.")
         tested_html = f"""
@@ -575,7 +648,8 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     f = []
     if kind in ("pass", "partial_pass"):
         f.append(f"<b>Everything checked out.</b> {'All ' + str(n) + ' spots' if quick else 'Every block'} read back exactly as written.")
-        f.append("<b>No errors were reported</b> by the drive while writing or reading.")
+        if not r.get("rereads"):
+            f.append("<b>No errors were reported</b> by the drive while writing or reading.")
     elif kind == "fake" and a["wrap"]:
         f.append(f"<b>The drive has about {gb(a['usable'])} of real memory.</b> Test data written beyond that point "
                  "reappeared at lower addresses (“wrap-around”), overwriting what was stored there.")
@@ -627,8 +701,17 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                      "overwriting what was there.")
         else:
             f.append("<b>Data is thrown away:</b> spots above the limit returned content that did not contain the test data.")
+    elif kind == "faulty" and a["write_stop"] and quick:
+        f.append(f"<b>Writing failed during the test.</b> {r['checked_samples']} of {n} spots were checked, and those held "
+                 "their test data.")
+    elif kind == "faulty" and a["write_stop"]:
+        f.append(f"<b>Writing failed after {gb(tested)}.</b> What was written up to there was read back correctly; nothing "
+                 "beyond it was tested." if tested else "<b>No test data could be written.</b>")
     elif kind == "faulty":
-        where = ("only in the last few percent of the drive" if a.get("end_only") else
+        where = ("in the part that was tested" if a["short"] else
+                 ("only in the last few percent of the drive" if quick else
+                  "only at the end of what was tested, in a few percent of the drive") if a.get("end_only") else
+                 "almost all of it from one point in the free space onwards" if a["few_tested"] else
                  f"almost all of them from about {gb(a['errors_from'], 1)} onwards" if a["errors_from"] is not None else
                  "not in one block at the end of the drive")
         f.append(f"<b>Errors were found in {'%d of %d spots' % (r['bad_samples'], n) if quick else size(r['bad_bytes']) + ' of data'}</b>, {where}.")
@@ -638,8 +721,8 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         f.append("<b>The drive gave no warning.</b> Every write was reported as successful, so a camera, phone or "
                  "computer would have no way of knowing data was being lost.")
     if a["early"] and kind in ("fake", "faulty", "not_saving"):
-        f.append(f"<b>The test stopped early</b>, after writing {gb(tested)}. It had already found enough missing data, "
-                 "so the rest of the map is marked as not tested.")
+        f.append(f"<b>The test stopped early</b>, after writing {gb(tested)}. Samples showed that much of it could not be "
+                 "read back correctly, so the rest of the map is marked as not tested.")
     if kind == "fake" and not quick and not a["wrap"] and not a["displaced"]:
         f.append("<b>Earlier data survived.</b> The working area stayed intact after "
                  + ("more data was written." if a["early"] else "the rest of the drive was filled.")
@@ -653,9 +736,18 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                  "rest of the drive was not checked. This is not counted against the drive.")
     if quick and r.get("unreadable_samples"):
         f.append(f"<b>{r['unreadable_samples']} spot(s) could not be read at all</b>, so no test data was written there.")
+    if quick and r.get("unsteady_samples"):
+        f.append(f"<b>{r['unsteady_samples']} spot(s) gave different data each time they were read</b>, so no test data was "
+                 "written there.")
     for note in r.get("notes", [])[:6]:
         f.append(esc(note))
-    if a["displaced"] and kind == "fake" and a["has_existing"]:
+    if small:
+        f.append(f"<b>{small}.</b> If the label really says that, the drive is smaller than it was sold as.")
+    if a["wrap"] and not quick and a["has_existing"]:
+        f.append("<b>Your existing files have probably been overwritten.</b> On this kind of fake, data written beyond the "
+                 "real memory replaces what was stored first, which is usually the files already there. Check the "
+                 "important ones.")
+    elif a["displaced"] and kind == "fake" and a["has_existing"]:
         f.append("<b>Your existing files may be damaged or gone</b>, because older data is lost first. Check the "
                  "important ones.")
     elif kind == "fake" and not quick and a["has_existing"] and r["aliased_sectors"] == 0:
@@ -684,7 +776,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
   this one stores only about {a['usable'] / reported * 100 if reported else 0:.0f}% of it.</p>
   <ul>
     {'<li><b>A suspiciously round size.</b> The drive reports exactly ' + f"{reported:,}" + f' bytes ({reported // 2**20:,} MiB), a round figure typical of tampered drives. Genuine drives usually report slightly less than their label.</li>' if a['round_size'] else ''}
-    {'' if a['displaced'] else f"<li><b>Real storage of about {about}.</b> This matches a common, inexpensive memory size of the kind used in counterfeits.</li>"}
+    {'' if a['displaced'] else f"<li><b>Real storage of about {about}.</b> Counterfeits are made from smaller, cheaper memory than the label says.</li>"}
     <li><b>Silent data loss.</b> A failing genuine drive normally reports errors or becomes read-only. This drive accepts data and quietly loses it, which is how fake-capacity cards and USB drives behave.</li>
   </ul>
   <div class="callout"><b>The practical risk:</b> {risk}</div>"""
@@ -722,6 +814,9 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         if a["big_loss"]:
             signs += ("<li><b>A large share of the data was silently lost.</b> Some fakes keep only the newest data, "
                       "up to their real size, and lose the rest.</li>")
+        if a["few_tested"] and not a["big_loss"]:
+            signs += ("<li><b>Everything failed from one point in the free space onwards.</b> That is how most fakes behave. "
+                      f"But files fill most of the drive, so only {gb(tested)} could be tested.</li>")
         if quick and not by_errors:
             signs += ("<li><b>Some fakes can pass a quick test.</b> They use their small real memory for whatever is "
                       "written first or last. A quick test writes too little to fill it; a full test does.</li>")
@@ -747,7 +842,8 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                  "format the drive or test it again until then: they all write to it.")
     elif kind == "faulty":
         means = f"""
-  <p>Parts of the drive’s memory do not store data reliably. This usually means the memory is wearing out, was
+  <p>{'The drive refuses to store data it should have room for' if a['write_stop'] else
+      'Parts of the drive’s memory do not store data reliably'}. This usually means the memory is wearing out, was
   damaged, or is of poor quality.{' A quick test can’t rule out every kind of fake.' if quick else ''}</p>
   <div class="callout"><b>The practical risk:</b> files stored on this drive may be silently corrupted. Problems
   like this often get worse over time.</div>"""
@@ -775,6 +871,9 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
   but use slower or lower-quality memory that may wear out sooner. This test can’t detect those: it checks whether data
   is stored correctly, not who made the drive, how fast it should be or how long it will last.</div>"""
         steps = ["<b>The drive can be used normally</b>, unless you have other reasons to doubt it."]
+        if small:
+            steps = [f"<b>Check the label again.</b> If it does say {claimed_s}, ask the seller for a refund or a drive of the "
+                     "right size, with this report as evidence."]
         if quick:
             steps.append("<b>For a more thorough check, run a full test</b>, which checks all the free space (it takes much longer).")
         steps += ["<b>Keep backups</b> of important photos and files. All flash memory wears out eventually.",
@@ -784,6 +883,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     elif kind == "incomplete":
         means = """<p>Because the test did not finish, this report only describes the part of the drive that was checked.</p>"""
         steps = ["<b>Run the test again</b> and let it finish, keeping the drive connected and the computer awake."]
+        steps = _stopped_steps(r.get("error_kind")) or steps
         if r.get("disconnected"):
             steps.append("<b>If the drive keeps disconnecting</b>, try another USB port or card reader. A drive that "
                          "drops out on its own can also be a sign of a faulty or fake drive.")
@@ -791,8 +891,8 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     else:
         means = "<p>No conclusion can be drawn about the drive, because the test could not run.</p>"
         if r.get("error_kind") == "blocked":
-            steps = ["<b>Use the full test instead.</b> It writes ordinary files, so security software doesn’t "
-                     "stop it, and you don’t need to change any settings.",
+            steps = ["<b>Use the full test instead.</b> It writes ordinary files, so security software rarely "
+                     "stops it, and you don’t need to change any settings.",
                      "<b>If you want the quick test anyway</b>, follow <i>My security software warns about the "
                      f"app</i> in the instructions at {HOME_URL}: allow only the official download, kept in a "
                      "protected folder such as Program Files, and remove the permission again after testing."]
@@ -807,6 +907,8 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         elif r.get("error_kind") == "in_use":
             steps = ["<b>Close everything using the drive</b>: File Explorer windows, photo programs and open "
                      "documents. Then start the test again."]
+        elif _stopped_steps(r.get("error_kind")):
+            steps = _stopped_steps(r.get("error_kind"))
         else:
             steps = ["<b>Check the drive is inserted properly</b> and not write-protected, then try again.",
                      "<b>If it keeps happening</b>, try another USB port or card reader, or the other type of test."]
@@ -822,7 +924,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                      "from the official release page, allow it in your security software for now (see <i>My security "
                      f"software warns about the app</i> in the instructions at {HOME_URL}), put the data back, then "
                      "remove the permission.",
-                     "<b>After that, test the drive with the full test</b>, which security software doesn’t stop."]
+                     "<b>After that, test the drive with the full test</b>, which security software rarely stops."]
         else:
             steps = [restore] + [x for x in steps if "can be used normally" not in x]
         summ += (" <b>Important: some of the drive’s original data has not been put back yet. Don’t use or "
@@ -852,8 +954,8 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     if quick:
         method = ("The quick test uses the same general approach as other tools for checking cards and USB drives: it samples spots "
                   "spread over the whole drive. The drive was locked for "
-                  "exclusive use (no administrator rights needed), one spot was written back unchanged to check writes are "
-                  "allowed, the original data at each spot was saved to the computer, test data stamped with a unique "
+                  "exclusive use (no administrator rights needed), the original data at each spot was read twice and saved to "
+                  "the computer, one block was written back unchanged to check writes are allowed, test data stamped with a unique "
                   "run identifier and its position was written to every spot, then all spots were read back directly (no cache) and "
                   "compared byte for byte, and against the saved original data to spot writes the drive ignored. Finally "
                   "the original data was restored, highest spots first, and each spot read back to confirm it. Because it samples the drive, a quick test can miss "
@@ -868,7 +970,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                   "re-reads samples of what it has written, and stops filling if at least a quarter (and 1 GB) is gone. "
                   "A failed block carrying another block’s stamp "
                   "means data is being overwritten; one with no valid stamp means it was never stored. Speeds may be limited by the "
-                  "card reader, so they are not used as evidence. Existing files on the drive are not touched.")
+                  "card reader, so they are not used as evidence. The app doesn’t change files already on the drive, unless you chose to delete them.")
     if kind == "error":
         method = ("This describes how the test normally works; this time it stopped before checking the drive. "
                   + method)
@@ -1093,7 +1195,7 @@ def save_report(result: dict, brand: str = "", claimed_gb: float | None = None,
         name = f"{base_name} ({k})"
         k += 1
     # The card's own file names and serial number stay private: they aren't needed to read the result.
-    saved = dict(result, drive={k2: v for k2, v in result["drive"].items() if k2 not in ("entries", "serial")})
+    saved = dict(result, drive={k2: v for k2, v in result["drive"].items() if k2 not in ("entries", "serial", "volume_serial", "label")})
     with open(os.path.join(raw_dir, name + ".json"), "x", encoding="utf-8") as f:
         json.dump({"brand": brand, "claimed_gb": claimed_gb, "verdict": a["label"], "result": saved}, f, indent=1)
 

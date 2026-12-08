@@ -5,6 +5,7 @@ import argparse
 import ctypes
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -225,7 +226,7 @@ class App(tk.Tk):
         self.drive_box["values"] = [d.describe() for d in self.drives]
         if not self.drives:
             self.drive_choice.set("")
-            self.drive_box.set("No removable cards or USB drives found. Insert one and press Refresh.")
+            self.drive_box.set("No removable cards or USB drives found. Insert one that opens in File Explorer, then press Refresh.")
         else:
             idx = next((i for i, d in enumerate(self.drives) if prev and d.letter == prev.upper()), 0)
             self.drive_box.current(idx)
@@ -251,9 +252,9 @@ class App(tk.Tk):
     def drive_caution(self, d: winio.DriveInfo) -> str | None:
         """Something worth knowing before testing this drive, or None."""
         if d.partly_covered:
-            return (f"{d.letter}: covers only {winio.fmt_gb(d.partition_length)} of this "
+            return (f"{d.letter}: covers only {winio.fmt_gb(d.reach)} of this "
                     f"{winio.fmt_gb(d.disk_size)} device. The rest (another partition or unformatted space) "
-                    "won’t be tested, so a fake drive could still pass.")
+                    "may not be tested, so a fake drive could still pass.")
         return None
 
     def _update_drive_info(self):
@@ -284,7 +285,8 @@ class App(tk.Tk):
                    f"({winio.fmt_gb(space)}) and reads it all back. Expect roughly {fmt_time(fast)} to "
                    f"{fmt_time(slow)}, depending on the drive’s speed; most large fakes are found sooner.")
             if d.entries and not self.wipe.get():
-                msg += f" Only free space is tested; files already on the drive are kept."
+                msg += " Only free space is tested; the app doesn’t change files already on the drive, but " \
+                       "copy them somewhere else first: on some fakes, new data overwrites them."
         else:
             msg = "Writes test data to all free space and reads it all back. Slow, but checks everything. Most large " \
                   "fakes are found sooner."
@@ -310,12 +312,19 @@ class App(tk.Tk):
                                 "If the drive works normally, you can delete that folder.")
             return
         for meta in pending:
+            if meta.get("_busy"):
+                messagebox.showinfo(APP_NAME, "Data saved from a drive by an interrupted quick test can’t be opened right "
+                                    "now. Another program may be using it. It is kept: start the app again later, and "
+                                    "don’t use that drive until its data is back.\n\nNo drive can be tested until then. If "
+                                    "this keeps happening after restarting the PC, and you don’t need that data, delete "
+                                    f"this file:\n{meta['_json']}")
+                continue
             if not meta.get("_valid"):
                 # Old format (earlier versions) or damaged: never write it to a card.
                 if messagebox.askyesno(APP_NAME, "Data saved from a drive by an interrupted quick test can’t be put back "
                                        "(it is from an older version of the app, or damaged).\n\n"
                                        "Delete it? (Choose No to keep it in "
-                                       f"{winio.app_data_folder()}.)", icon="warning"):
+                                       f"{winio.app_data_folder()}.)", icon="warning", default="no"):
                     engine.discard_backup(meta)
                 continue
             when = winio.clean_text(str(meta.get("created", "")).replace("T", " "))[:20]
@@ -326,12 +335,16 @@ class App(tk.Tk):
                 f"started {when} was stopped before all of the drive’s original data was put back.\n\n"
                 "Yes: put it back now. Insert that card or USB drive first. Only spots that still hold the "
                 "test’s data are changed, so nothing else on it is overwritten.\n"
-                "No: delete the saved data (only if you have reformatted the drive, or don’t need its files).\n"
-                "Cancel: ask again next time.", icon="warning")
+                "No: delete the saved data instead (the app asks again before deleting it).\n"
+                "Cancel: not now. The data is kept, and the app asks again next time.", icon="warning")
             if ans is None:
                 continue
             if ans is False:
-                engine.discard_backup(meta)
+                if messagebox.askyesno(
+                        APP_NAME, "Permanently delete this saved data?\n\nIt is the only copy of what was on those parts of "
+                        "the drive, and files on the drive may be damaged without it. Delete it only if you have "
+                        "reformatted the drive or don’t need its files.", icon="warning", default="no"):
+                    engine.discard_backup(meta)
                 continue
             self._start_restore(meta)
             return                          # the rest are offered when this one has finished
@@ -376,15 +389,18 @@ class App(tk.Tk):
         def mine(m):
             if str(m.get("letter", "")).upper() == d.letter.upper():
                 return True
-            return bool(m.get("serial")) and m.get("serial") == d.serial and m.get("length") == d.partition_length
-        return any(m.get("_valid") and mine(m) for m in engine.pending_backups())
+            return m.get("length") == d.partition_length and any(
+                m.get(k) and m.get(k) == getattr(d, k) for k in ("serial", "volume_serial"))
+        return any(m.get("_busy") or m.get("_valid") and mine(m) for m in engine.pending_backups())
 
     # ------------------------------------------------------------ running
     def busy(self) -> bool:
         return self.worker is not None and self.worker.is_alive()
 
     def _claimed(self) -> float | None:
-        s = self.capacity.get().strip().lower().replace("gb", "").replace(",", ".").strip()
+        s = self.capacity.get().strip().lower().replace("gb", "").strip()
+        # 1,000 is a thousand, 1,5 is one and a half
+        s = re.sub("[.,]", "", s) if re.fullmatch(r"[1-9]\d{0,2}([.,]\d{3})+", s) else s.replace(",", ".")
         if not s:
             return None
         try:
@@ -425,6 +441,8 @@ class App(tk.Tk):
             self._check_backups()
             return
 
+        wipe = mode == "full" and self.wipe.get() and d.has_files
+
         # confirmation
         lines = [f"Test drive {d.letter}:  {d.label or '(no label)'}  ·  {winio.fmt_gb(d.total)}  ·  {d.device_name}", ""]
         caution = self.drive_caution(d)
@@ -433,21 +451,27 @@ class App(tk.Tk):
         if mode == "quick":
             lines += ["The quick test locks the drive for a few minutes. Close any windows or programs using it.",
                       "Files on the drive are kept: the original data at each test spot is saved on this PC first and "
-                      "put back afterwards.",
+                      "put back afterwards. If any can’t be replaced, copy them first anyway: a faulty drive or a rare kind of "
+                      "fake can still lose files.",
                       "Do not remove the drive until the test has finished. If it is interrupted, the app offers to "
                       "put the data back the next time it starts."]
         else:
-            if self.wipe.get() and d.entries:
-                lines += [f"ALL {len(d.entries)} FILE(S) AND FOLDER(S) ON {d.letter}: WILL BE PERMANENTLY DELETED.", ""]
+            if wipe:
+                n = f"{len(d.entries)} FILE(S) AND FOLDER(S)" if d.entries else "FILES"
+                lines += [f"ALL {n} ON {d.letter}: WILL BE PERMANENTLY DELETED.", ""]
+            elif d.has_files:
+                lines += ["FIRST COPY ANY FILES YOU NEED FROM THE DRIVE. The app doesn’t change them, but on some fakes, "
+                          "filling the free space overwrites the files already there. Nothing can prevent that or bring "
+                          "them back.", ""]
             lines += ["The drive’s free space will be filled with test data, which is removed again at the end.",
                       "Do not remove the drive until the test has finished. The computer will be kept awake."]
         lines += ["", "Start the test?"]
-        if not messagebox.askyesno(APP_NAME, "\n".join(lines), icon="warning" if self.wipe.get() else "question"):
+        if not messagebox.askyesno(APP_NAME, "\n".join(lines), icon="warning" if mode == "full" and d.has_files else "question"):
             return
-        if mode == "full" and self.wipe.get() and d.entries:
-            if not messagebox.askyesno(APP_NAME, f"Last check: permanently delete everything on {d.letter}: "
-                                                 f"({', '.join(d.entries[:5])}{'…' if len(d.entries) > 5 else ''})?",
-                                       icon="warning"):
+        if wipe:
+            names = f" ({', '.join(d.entries[:5])}{'…' if len(d.entries) > 5 else ''})" if d.entries else ""
+            if not messagebox.askyesno(APP_NAME, f"Last check: permanently delete everything on {d.letter}:{names}?",
+                                       icon="warning", default="no"):
                 return
         # The dialogs can stay open indefinitely: make sure it's still the same card.
         if not d.same_card(winio.get_drive_info(d.letter)) or not winio.is_testable_removable(d.letter):
@@ -471,7 +495,7 @@ class App(tk.Tk):
         if mode == "quick":
             test = engine.QuickTest(d, emit, self.cancel)
         else:
-            test = engine.FullTest(d, emit, self.cancel, wipe_first=self.wipe.get())
+            test = engine.FullTest(d, emit, self.cancel, wipe_first=wipe)
 
         def work():
             result = test.run()
@@ -497,7 +521,7 @@ class App(tk.Tk):
         if messagebox.askyesno(APP_NAME, "Stop the test? A report of the part already checked will still be created."):
             self.cancel.set()
             self.cancel_btn.config(state="disabled")
-            self.phase_lbl.config(text="Stopping safely… (putting things back, please wait)")
+            self.phase_lbl.config(text="Stopping safely, please wait…")
 
     def _set_inputs(self, enabled: bool):
         st = "normal" if enabled else "disabled"
@@ -513,11 +537,22 @@ class App(tk.Tk):
         try:
             while True:
                 kind, data = self.events.get_nowait()
-                getattr(self, f"_on_{kind}", lambda **k: None)(**data)
+                try:
+                    getattr(self, f"_on_{kind}", lambda **k: None)(**data)
+                except Exception as e:  # noqa: BLE001 - one failed update must not freeze the window for good
+                    if self.closing and kind in ("finished", "restored"):
+                        self.destroy()
+                        return
+                    self.detail_lbl.config(text=f"The window could not be updated ({winio.describe(e) or type(e).__name__}).")
         except queue.Empty:
             pass
+        except tk.TclError:
+            return                              # the window has been closed
         self._fit_height()
-        self.after(150, self._pump)
+        try:
+            self.after(150, self._pump)
+        except tk.TclError:
+            pass
 
     def _fit_height(self):
         """Grow the window when its content grows (a verdict, a warning), so nothing is cut off."""
@@ -589,6 +624,12 @@ class App(tk.Tk):
                     text, color = "No problems found, but the drive could still be a fake: see the report.", "#b7791f"
                 else:
                     text = "Faulty, and possibly a fake: see the report."
+            elif analysis.get("claimed_mismatch") and kind == "pass":
+                text, color = "No storage problems found, but the drive is smaller than its label says: see the report.", "#b7791f"
+            elif analysis.get("write_stop"):
+                text = "Faulty: the drive stopped accepting data. See the report."
+            elif kind == "partial_pass":
+                text += " This doesn’t prove the drive is genuine."
             self.verdict_lbl.config(text=text, foreground=color)
             if kind == "error" and result.fatal_error:
                 messagebox.showwarning(APP_NAME, f"The test could not run.\n\n{result.fatal_error}")
@@ -641,10 +682,16 @@ class App(tk.Tk):
     # ------------------------------------------------------------ misc
     def open_report(self):
         if self.last_report and os.path.exists(self.last_report):
-            os.startfile(self.last_report)
+            self._open(self.last_report)
 
     def open_folder(self):
-        os.startfile(report.reports_folder())
+        self._open(report.reports_folder())
+
+    def _open(self, path):
+        try:
+            os.startfile(path)
+        except OSError:
+            messagebox.showinfo(APP_NAME, f"Windows could not open this, but it is saved here:\n{path}")
 
     def _on_close(self):
         if not self.busy():
@@ -678,7 +725,8 @@ def main(argv=None):
         # Nothing here needs administrator rights, and running elevated would let other programs
         # steer an elevated process through the user's own folders.
         _alert("Please start Flash Memory Tester normally, not as administrator. "
-               "It doesn't need administrator rights.")
+               "It doesn't need administrator rights.\n\nIf you did start it normally, this computer runs every "
+               "program as administrator. Use a standard Windows account or another computer instead.")
         return
     # One copy at a time: two copies could test the same card, or handle each other's saved card data.
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)

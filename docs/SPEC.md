@@ -40,16 +40,21 @@ These must always hold. A change that weakens one needs the maintainer's explici
 - **S1. Removable drives only.** Never the system drive, or one the app or Windows is using: the exe's own drive,
   its unpack folder, `%TEMP%`, Documents or `%LOCALAPPDATA%` (`is_testable_removable`, `app_drive_letters`).
 - **S2. Check it is still the same drive** after every point where it could have been swapped: on Start, after the
-  confirmations, when the test begins, and (quick test) after locking. If it isn't, change nothing, including any
-  test folder on the other drive.
+  confirmations, when the test begins, (quick test) after locking and before putting data back, and (full test) all
+  through *Delete all files*, after it, and before removing the test files. If it isn't, change nothing on it, including
+  any test folder.
 - **S3. Never force a lock or dismount.** Another program may have unsaved work on the drive.
 
 **Full test**
 
-- **S4. Existing files are never touched** unless the user ticks *Delete all files on the drive first*. If the drive
-  holds files, a second confirmation is required.
-- **S5. Never follow links on the drive** (junctions, symbolic links). A prepared drive could otherwise make the app
-  write to or delete from the PC.
+- **S4. The app never changes existing files** unless the user ticks *Delete all files on the drive first*. If the drive
+  holds files, or they can't be listed, a second confirmation is required whose default is No. Cancel must stop the
+  deletion at once. This doesn't make them safe: on a wrap-around fake, or one that keeps
+  only the newest data, filling the free space destroys them inside the drive, and nothing can prevent it. So the
+  confirmation must say to copy them first, and nothing may promise that they survive a full test.
+- **S5. Never leave the drive.** Don't follow links on it (junctions, symbolic links), and don't use a file name from it
+  that Windows doesn't allow (`_child`). A prepared drive could otherwise make the app write to or delete from the PC.
+  Before deleting all files, check every name first, and delete nothing if one is unsafe.
 - **S6. Apart from S4's option, `FlashTester-testdata` is the only thing the test removes**, and only on the confirmed
   drive. That includes one left by an interrupted test.
 
@@ -57,14 +62,23 @@ These must always hold. A change that weakens one needs the maintainer's explici
 
 - **S7. Save before writing.** The original data of every spot, its checksum and its details file must be safely on the
   PC's disk before any test data is written to the drive. If the PC lacks the space, stop with nothing changed.
+  Saved data must have read the same at least twice (`_confirm`). Even the write check (D13) comes after saving, and
+  its spot is restored and checked like the others.
 - **S8. Always put the data back**, also after an error, a cancel or a disconnect. Go from the highest spot to the
-  lowest, so that on a wrap-around fake the real data is written last. Read each spot back.
-- **S9. Keep the saved data until nothing more can be put back.** If some is left, say so first in the window and the
-  report, whatever the verdict. Offer to restore it at every start, and block new tests on that drive until then.
+  lowest, so that on a wrap-around fake the real data is written last. Read each spot back. When all are done, read
+  them all once more before deleting the saved data (D21).
+- **S9. Keep the saved data unless every spot holds its original data again**, also if a spot failed the test or holds
+  something else now. The only exception is a fake's missing memory, which never held any (S11). If some is left, say so first in the window and
+  the report, whatever the verdict. Offer to restore it at every start, and block new tests on that drive until then.
+  Only the user may delete it before that, after a second question whose default is No.
 - **S10. A later restore trusts the drive, not the saved file.** Write only over blocks that are exactly what this test
-  wrote. Never write a damaged, edited, old-format or mismatched copy. The one exception is spots that can't be read:
-  they get their saved content back, and only if nothing else shows it is a different drive.
-- **S11. Spots that couldn't be read when saving are never written to.**
+  wrote (decided for each 512-byte piece), and read them again just before writing. Never write a damaged, edited, old-format or mismatched copy. There are two
+  exceptions. 4 KB blocks that can't be read get their saved content back, and only if nothing else shows it is a
+  different drive. A spot that the drive corrupted is written again if it still holds exactly what it was left
+  with (`left` in the details file, D25).
+- **S11. Never write to a spot whose content isn't known**: one that couldn't be read when saving, or that read
+  differently each time. A spot that is pure noise, with nothing in common from one read to the next in at least 98% of
+  its blocks, is a fake's missing memory, and may be tested.
 
 **App and report**
 
@@ -74,7 +88,8 @@ These must always hold. A change that weakens one needs the maintainer's explici
   general, not about one product.
 - **S14. Text from the drive or typed by the user is untrusted.** Clean it (`clean_text`) and escape it (`esc`) in the
   report. The report allows no scripts and loads nothing.
-- **S15. Keep private details out of saved results**: no file names from the drive and no device serial.
+- **S15. Keep private details out of saved results**: no file names or label from the drive, and no device or volume
+  serial.
 - **S16. Never overwrite an existing report.**
 
 ## 3. Kinds of bad drive, and what each test can see
@@ -107,33 +122,44 @@ README's verdict table and in that function.
 | Verdict | Needs |
 |---|---|
 | Passed | The test finished and everything checked read back exactly |
-| Passed for the part tested | As above, but the drive letter covers less than 90% of the device |
+| Passed, but smaller than its label | As above, but the drive reports less than 85% of the size typed in |
+| Passed for the part tested | As for *Passed*, but the drive letter (in the full test also its file system) covers less than 90% of the device |
 | Passed, but possibly fake | Quick test passed, but the size is suspicious (`suspicious_size`) |
 | Not genuine (fake capacity) | Evidence of *missing* memory: a working part then (almost) all silently lost, wrap-around, or old data seen disappearing |
-| Faulty | Errors that don't fit a fake |
-| Faulty, possibly fake | Faulty, and one of: a suspicious size (quick test), at least 25% silently lost, or the pattern of a fake but mostly with reported errors (`errors_from`) |
-| Faulty (not saving data) | Nothing written was kept, not even at the start |
+| Faulty | Errors that don't fit a fake, or the drive stopped accepting data (`write_stop`) |
+| Faulty, possibly fake | Faulty, and one of: a suspicious size (quick test), at least 25% silently lost, the pattern of a fake but mostly with reported errors (`errors_from`), or that pattern in the little free space of a nearly full drive (`few_tested`) |
+| Faulty (not saving data) | Nothing written was kept, not even at the start of the free space (`at_start`) |
 | Test incomplete | Cancelled, disconnected or failed part-way; covers only what was checked |
 | Test could not run | Stopped before anything was checked |
 
 - **V1. "Not genuine" is an accusation** that people take to sellers. Use it only with evidence of missing memory.
-  A suspicious size, the brand or the speed is never enough.
+  A suspicious size, the brand or the speed is never enough. Nor is one misplaced block: wrap-around counts only if the
+  rest of the drive fits it (`_wraps`, and in the full test no more survived than such a fake could hold, allowing for
+  existing files that lie in between).
 - **V2. An unfinished test can never read as a pass**, even if the error had no message.
-- **V3. Problems that aren't the drive's fault never count against it**: unplugged, blocked by security software or a
-  policy, in use, or the PC's disk full.
+- **V3. Problems that aren't the drive's fault never count against it**, while reading as well as writing: unplugged, blocked by security software or a
+  policy, in use, the PC's disk full, or (full test) space taken by something else. What was written before that is still
+  checked, and bad data found there does count.
 - **V4. Reported errors point to a fault, silent loss to a fake.** If the drive reported errors for more than half of what
   failed, the verdict is never "Not genuine", unless wrap-around proves it. If everything fails from one point on, it is
   "Faulty, possibly fake", because some fakes may report errors above their real capacity.
-- **V5. Failures only in the last few percent are a fault**, not fake capacity.
+- **V5. Failures only in the last few percent are a fault**, not fake capacity. That means of the drive as well as of what
+  was tested: on a nearly full drive, little is tested. But then a fake couldn't have lost more either, so below 25%
+  tested the report says "possibly fake" and doesn't rule one out.
 - **V6. Samples alone never decide a full test.** After stopping early, it reads back everything it wrote. If that finds
-  nothing wrong, there is no verdict.
+  nothing wrong, there is no verdict. Old data seen disappearing (`displaced`) must be missing in that full read too.
 - **V7. Stopping early can only show that a drive is bad.** A drive can pass only if all its free space was filled and
-  read back.
+  read back, whatever the reason for stopping (`short`).
 - **V8. State only what was measured.** If something is an estimate or a likely explanation, say so. For example, the app
   doesn't look up where existing files are, so the map shows them as a separate block.
 
 - **V9. A pass never means "genuine".** It means data was stored correctly where it was tested. The window, the report and
   the README must say so wherever they explain a pass, and must not use words such as "authentic" or "certain".
+- **V10. One glitch never condemns a drive**, in any phase of either test. A wrong or failed read must show twice
+  (`REREAD_MAX`). An error when writing, or when creating or opening a test file, must show three times, also "write-protected".
+  If it doesn't, the report mentions it; four or more such cases (`SHAKY`) without a lasting problem give no clear result.
+- **V11. Data that changes isn't a reported error.** Spots that read differently each time (`unsteady`) count as bad, but
+  never as errors the drive reported (V4) and never as proof that it isn't saving.
 
 ## 5. Decisions and why
 
@@ -158,6 +184,14 @@ These look like things to simplify. Each is there for a reason, often because so
 | D15 | Edge makes the PDF. The app waits for a complete file after Edge exits, tries three times, then saves HTML | On some PCs Edge hands the job to another process and exits at once |
 | D16 | Report pages have a fixed height, and page 1 uses smaller text when it is long | Text past the end of a page is cut off without warning |
 | D17 | The exe bundles only the icon; build tools are pinned by hash | Smaller download, repeatable build |
+| D18 | The app deletes folders itself instead of with `shutil.rmtree` (`_remove_any`) | `rmtree` joins names from the drive without checking them. A name with a drive letter in it points at the PC |
+| D19 | Windows errors 5, 32 and 33 never count as drive errors in the full test (`NOT_THE_DRIVE`). A test file in use is waited for (`BUSY_*`) | A virus scanner that had a test file open made a good drive "Faulty" |
+| D20 | A write error must show three times, with a pause in between | One glitch must not condemn a drive (V10) |
+| D21 | The quick test saves all spots, then reads them all again | A drive that misreads silently would get wrong data back as its "original". A read straight after another could come from the card reader's own memory, so another spot is read in between. For the same reason, restored spots are all read again at the end |
+| D22 | Wrap-around in the quick test is checked for every smaller size that fits (`_smallest_period`) | The distance found can be several times the real capacity |
+| D23 | A later restore reads at most 8 unreadable spots block by block each time (`SLOW_SPOTS`) | Each failed read can take many seconds. The saved data of the rest is kept for another try |
+| D24 | Test files are never compressed (`no_compression`) | On a compressed NTFS drive Windows would store less than the test wrote |
+| D25 | The details file records what a spot held after its data couldn't be put back (`_note_left`) | Otherwise a later restore can't tell the drive's own garbage from new files, and could never repair the spot |
 
 ## 6. Wording
 
@@ -177,6 +211,8 @@ can't show how Windows or a real controller behaves: D5, D10 and D15 were all fo
 | Tested for real | Result |
 |---|---|
 | Fake 32 GB card, 4.25 GB real, discarding (1.2.0) | Both tests: not genuine, right capacity. Full test also straight after another, with files on the card, and from the built exe |
+| The same fake 32 GB card, empty (code after 1.2.1, run from Python, not from a built exe) | Quick test: not genuine, about 4.3 GB, in 2.5 minutes. The first 4.2 GB, checked in full, was bit-for-bit identical afterwards, and no saved data was left over. Full test: stopped early, not genuine, 4.24 GB, in 16.5 minutes, test files removed |
+| Genuine 16 GB card, empty (code after 1.2.1, run from Python, not from a built exe) | Quick test: passed in 43 s, reading every spot twice, and the whole card was bit-for-bit identical afterwards. Full test: passed in 7 minutes, filled completely, no errors or retries, test files removed |
 | Genuine 16 GB card, empty (1.2.1, from the built exe) | Full test: passed in 7 minutes, filled completely, no errors. Quick test: passed in under a minute, and the whole card was bit-for-bit identical afterwards |
 | Genuine 16 GB card (before 1.2.0) | Both tests passed. After the quick test the whole card was bit-for-bit identical |
 | Failed 8 GB card, silently read-only (before 1.2.0) | Full test: detected |
@@ -188,6 +224,8 @@ can't show how Windows or a real controller behaves: D5, D10 and D15 were all fo
 - wrap-around fakes
 - fakes that keep only the newest data, or fill as they are written to
 - the HTML fallback in its current form, and most error cases
+- changes since 1.2.1 that a healthy card doesn't exercise: file names Windows doesn't allow, test files blocked or in use, running out of space,
+  repeated write or read errors, a drive that locks itself part-way in either test, cancelling or swapping while deleting, and the stricter rules for keeping and restoring saved data
 
 Update this section whenever a real drive is tested. Don't describe simulated results as real ones.
 
@@ -198,6 +236,13 @@ These are accepted, not bugs. The full list is in the README under *Known limita
 - A genuine drive's full test takes as long as writing and reading all its free space.
 - A counterfeit with its full capacity passes both tests (section 3).
 - The quick test can miss small faults between spots, and the two kinds of fake in section 3.
+- The full test can destroy files already on some fakes (S4), or on a drive whose record of free space is damaged.
+- After a quick test of a faulty drive, the app can go on offering saved data that can't be put back, until the user
+  deletes it. That is better than deleting the only copy (S9).
+- Full-test files that can't be opened because the fake damaged its own file system count as read errors, so the verdict
+  can be "Faulty" instead of "Not genuine".
+- If the drive is used between an interrupted quick test and its restore, files saved or changed since can still be
+  damaged: the restore keeps new data, but old and new pieces may not belong together.
 - Card readers often give every card the same serial, so a swapped card of the same size, format and label can't always
   be noticed.
 - The exe isn't code-signed, so Windows and antivirus programs may warn about it.

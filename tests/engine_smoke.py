@@ -17,6 +17,7 @@ from flashtester import engine, report, winio
 from flashtester.winio import WinIOError
 
 MiB, GiB = 2**20, 2**30
+REAL_LOCK = engine._LockedVolume        # the suites below replace it
 FAILS = []
 POLICY_DENIES_WRITES = [False]          # simulated Group Policy for the quick test
 
@@ -53,8 +54,9 @@ def make_junction(link, target):
     subprocess.run(["cmd", "/c", "mklink", "/J", link, target], check=True, stdout=subprocess.DEVNULL)
 
 
-def run_full(folder, behaviour, cancel_at=None, existing=0, wipe=False, swap=False, links=(), **kw):
+def run_full(folder, behaviour, cancel_at=None, existing=0, wipe=False, swap=False, links=(), hook=None, **kw):
     """behaviour: healthy | discard | wrap | disconnect | unopenable | readonly.
+    hook(op, x): called for each test file (op "create" or "open") and each write (op "write"), and may raise.
     wipe: tick 'delete all files first'; swap: a different card is in the drive by the time it starts."""
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder)
@@ -79,9 +81,17 @@ def run_full(folder, behaviour, cancel_at=None, existing=0, wipe=False, swap=Fal
             idx = int(name[:4]) if name[:4].isdigit() else 0     # probe.dat sits at the start of free space
             if behaviour == "unopenable" and not write and idx == 2:
                 raise WinIOError(2, "The system cannot find the file specified")
+            if hook and name[:4].isdigit():
+                hook("create" if write else "open", idx * engine.FILE_SIZE)
             super().__init__(path, write, create, share)
             self.base, self.pos = idx * engine.FILE_SIZE, 0
             self.probe = not name[:4].isdigit()
+
+        def write(self, buf, n):
+            if hook and not self.probe:
+                hook("write", self.base + self.pos)
+            super().write(buf, n)
+            self.pos += n
 
         def read(self, buf, n):
             x = self.base + self.pos
@@ -104,6 +114,8 @@ def run_full(folder, behaviour, cancel_at=None, existing=0, wipe=False, swap=Fal
             self.pos = offset
 
     engine.Handle = FakeHandle
+    saved_lock = engine._LockedVolume
+    engine._LockedVolume = lambda letter, write=True: type("V", (), {"close": lambda self: None})()
     cancel = threading.Event()
 
     def emit(kind, **d):
@@ -114,7 +126,7 @@ def run_full(folder, behaviour, cancel_at=None, existing=0, wipe=False, swap=Fal
     try:
         r = t.run()
     finally:
-        engine.Handle = real_handle
+        engine.Handle, engine._LockedVolume = real_handle, saved_lock
     a = report.analyse(r.to_dict(), 32)
     left = os.listdir(folder)
     return r, a, left
@@ -655,6 +667,10 @@ def quick_suite(base):
 
     small_card_suite(base)
     restore_edge_suite(base, L)
+    review_quick_suite(base, L)
+    window_suite(base, L)
+    second_review_suite(base, L)
+    third_review_suite(base, L)
 
 
 def kept_backup(base, L):
@@ -710,7 +726,7 @@ def backup_safety_suite(base, L):
     used = m["positions"][5] // 4096                         # the card was used after the test
     dev.store[used] = b"\x07" * 4096
     ok, msg = engine.restore_backup(m)
-    check("card used since: new data kept, rest restored", ok and dev.store[used] == b"\x07" * 4096 and
+    check("card used since: new data kept, rest restored, saved data kept", not ok and engine.pending_backups() and dev.store[used] == b"\x07" * 4096 and
           dev.damaged_sectors() == [used], f"{msg} damaged={dev.damaged_sectors()[:3]}")
 
     dev, meta = kept_backup(base, L)
@@ -971,7 +987,7 @@ def audit_fix_suite(base, L):
     os.makedirs(folder)
     open(os.path.join(folder, "Private name.docx"), "w").close()
     real_remove = engine._remove_any
-    engine._remove_any = lambda path: (_ for _ in ()).throw(PermissionError(13, "Access is denied", path))
+    engine._remove_any = lambda path, guard=None: (_ for _ in ()).throw(PermissionError(13, "Access is denied", path))
     try:
         engine.wipe_drive(make_sim_drive(folder, FULL_TOTAL))
         msg = ""
@@ -995,9 +1011,29 @@ def restore_edge_suite(base, L):
         dev.store[s_] = b"\x55" * 4096                        # torn test data
     dev.unreadable = [(p3, p3 + size)]
     ok, msg = engine.restore_backup(engine.pending_backups()[0])
-    dev.unreadable = ()
+    check("unreadable spot that stays unreadable: backup kept", not ok and len(engine.pending_backups()) == 1, msg)
+    real_write = dev.write
+
+    def heal(buf, pos, n):                                    # real drives can usually read a spot again once rewritten
+        real_write(buf, pos, n)
+        if pos == p3:
+            dev.unreadable = ()
+    dev.write = heal
+    ok, msg = engine.restore_backup(engine.pending_backups()[0])
     check("unreadable spot is written back, not skipped", ok and not dev.damaged_sectors(), msg)
     check("unreadable spot: backup removed after restoring", engine.pending_backups() == [])
+
+    # one unreadable block in a spot whose other blocks hold newer data
+    dev, meta = kept_backup(base, L)
+    for s_ in range(p3 // 4096, (p3 + size) // 4096):
+        dev.store[s_] = b"\x07" * 4096
+    dev.unreadable = [(p3, p3 + 4096)]
+    dev.write = lambda buf, pos, n, w=dev.write: (w(buf, pos, n), pos == p3 and setattr(dev, "unreadable", ()))
+    ok, msg = engine.restore_backup(meta)
+    check("unreadable block beside newer data: only that block is changed, saved data kept", not ok and
+          engine.pending_backups() and
+          dev.store[p3 // 4096] == dev.original(p3 // 4096) and
+          all(dev.store[s_] == b"\x07" * 4096 for s_ in range(p3 // 4096 + 1, (p3 + size) // 4096)), msg)
 
     # Planted look-alike: right header (magic + run id + a valid position) but the wrong content
     dev, meta = kept_backup(base, L)
@@ -1006,7 +1042,7 @@ def restore_edge_suite(base, L):
     fake_blk = pat.block(j, 4096)[:24] + b"\xEE" * (4096 - 24)
     dev.store[(j + 4096) // 4096] = fake_blk
     ok, msg = engine.restore_backup(engine.pending_backups()[0])
-    check("look-alike test block is left alone", ok and dev.store[(j + 4096) // 4096] == fake_blk, msg)
+    check("look-alike test block is left alone, saved data kept", not ok and engine.pending_backups() and dev.store[(j + 4096) // 4096] == fake_blk, msg)
 
     # Half-written block: the first 512 bytes kept the original, the rest is test data
     dev, meta = kept_backup(base, L)
@@ -1032,8 +1068,8 @@ def restore_edge_suite(base, L):
     dev = SimVolume(L)
     dev.flaky = (1 + 256, r0.drive["sample_positions"][20], "garble")
     r, a, pend = run_quick(base, dev)
-    check("spot garbled after restoring: counted as faulty, no dead-end backup",
-          a["kind"] != "pass" and pend == [] and r.cells[20] == "bad", f"{a['kind']} pend={len(pend)}")
+    check("spot garbled after restoring: counted as faulty, saved data kept",
+          a["kind"] != "pass" and len(pend) == 1 and r.backup_kept and r.cells[20] == "bad", f"{a['kind']} pend={len(pend)}")
     dev = SimVolume(L)
     dev.flaky = (1 + 256, r0.drive["sample_positions"][20], "ignore")
     r, a, pend = run_quick(base, dev)
@@ -1043,6 +1079,902 @@ def restore_edge_suite(base, L):
         dev.flaky = None
         ok, msg = engine.restore_backup(pend[0])
         check("spot still holding test data: later restore fixes it", ok and not dev.damaged_sectors(), msg)
+
+
+def raising(op, at, code, times=10**9):
+    """A hook for run_full: this operation fails with this Windows error from this position on."""
+    left = [times]
+
+    def hook(o, x):
+        if o == op and x >= at and left[0] > 0:
+            left[0] -= 1
+            raise WinIOError(code, "simulated")
+    return hook
+
+
+def review_full_suite(base):
+    """Full-test problems found by the first independent review (1.2.1)."""
+    print("Full test: fixes from the 1.2.1 review")
+    f = os.path.join(base, "card")
+    saved = engine.BUSY_TRIES, engine.BUSY_WAIT
+    engine.BUSY_TRIES, engine.BUSY_WAIT = 3, 0.01
+    try:
+        r, a, _ = run_full(f, "healthy", hook=raising("create", 0, 5))
+        check("blocked from the start: no verdict on the drive", a["kind"] == "error" and r.error_kind == "blocked_full", a)
+        r, a, _ = run_full(f, "healthy", hook=raising("write", 100 * MiB, 5))
+        check("blocked part-way: incomplete, not faulty", a["kind"] == "incomplete" and r.tested_bytes == 100 * MiB and
+              r.error_kind == "blocked_full" and not a["bad_so_far"], a["label"])
+        r, a, _ = run_full(f, "discard", capacity=60 * MiB, hook=raising("write", 200 * MiB, 5))
+        check("blocked part-way on a fake: what was found still counts", a["kind"] == "fake", a["label"])
+        r, a, _ = run_full(f, "healthy", hook=raising("open", 128 * MiB, 32))
+        check("test file in use throughout: incomplete, not faulty", a["kind"] == "incomplete" and
+              r.error_kind == "files_in_use" and not r.bad_bytes, a["label"])
+        r, a, _ = run_full(f, "healthy", hook=raising("open", 128 * MiB, 32, times=2))
+        check("test file in use for a moment: passes", a["kind"] == "pass", a["label"])
+    finally:
+        engine.BUSY_TRIES, engine.BUSY_WAIT = saved
+
+    for name, beh in (("healthy", "healthy"), ("a fake with more real memory than that", "discard")):
+        r, a, _ = run_full(f, beh, capacity=252 * MiB, hook=raising("write", 152 * MiB, 112))
+        html = report.build_html(r.to_dict(), "Sim", None)
+        check(f"drive full early ({name}): never a pass", a["kind"] == "incomplete" and r.error_kind == "space_taken" and
+              "ran out of space" in html, a["label"])
+    short = dict(r.to_dict(), fatal_error=None, completed=True)
+    check("less filled than planned, without a reason: never a pass", report.analyse(short, None)["kind"] == "incomplete")
+
+    r, a, _ = run_full(f, "healthy", hook=raising("write", 192 * MiB, 1117))
+    html = report.build_html(r.to_dict(), "Sim", None)
+    check("write error part-way: faulty, and says only what was measured", a["label"] == "Faulty" and a["write_stop"] and
+          "stopped accepting data after" in html and "0.00 GB of" not in html and "not in one block" not in html and
+          "can’t tell which" in html, a["label"])
+    r, a, _ = run_full(f, "healthy", hook=raising("write", 0, 1117))
+    check("every write fails: faulty, report renders", a["kind"] == "faulty" and
+          "did not accept any test data" in report.build_html(r.to_dict(), "Sim", None), a["label"])
+    r, a, _ = run_full(f, "healthy", hook=raising("write", 192 * MiB, 1117, times=2))
+    check("write error that goes away when tried again: passes", a["kind"] == "pass", a["label"])
+
+    r, a, _ = run_full(f, "discard", capacity=FULL_TOTAL - 8 * MiB)
+    check("only the last few percent lost: a fault, not fake capacity", a["kind"] == "faulty" and a["end_only"], a["label"])
+
+    # The samples say old data disappeared, but the full read-back finds one bad piece.
+    real_run = engine.FullTest._run
+
+    def odd_samples(self):
+        D, seen = engine.Handle, {}
+
+        class X(D):
+            def read(s_, buf, n):
+                x = s_.base + s_.pos
+                super().read(buf, n)
+                if s_.probe:
+                    return
+                if n == engine.CHECK_SIZE and x < 600 * MiB:
+                    seen[x] = seen.get(x, 0) + 1
+                    if seen[x] >= 2:
+                        buf.view[:n] = bytes(n)
+                elif n != engine.CHECK_SIZE and x == 200 * MiB:
+                    buf.view[:n] = bytes(n)
+        engine.Handle = X
+        return real_run(self)
+    engine.FullTest._run = odd_samples
+    try:
+        r, a, html, _ = run_early(base, "healthy")
+    finally:
+        engine.FullTest._run = real_run
+    check("samples alone never make 'not genuine'", r.stopped_early and not r.displaced and a["kind"] == "faulty", a["label"])
+
+    # tidying up when another drive has taken the letter
+    real_verify = engine.FullTest._verify
+
+    def swapped(self, files):
+        real_verify(self, files)
+        other = dataclasses.replace(self.drive, volume_serial=99)
+        engine.winio.get_drive_info = lambda letter: other
+    engine.FullTest._verify = swapped
+    try:
+        r, a, left = run_full(f, "healthy")
+    finally:
+        engine.FullTest._verify = real_verify
+    check("drive swapped before tidying up: the other drive's folder is left alone", engine.TEST_DIR in left and
+          any("Another drive is now" in n for n in r.notes), left)
+
+    # compressed folder (NTFS): the test files must not be compressed
+    import subprocess
+    comp = os.path.join(base, "compressed")
+    shutil.rmtree(comp, ignore_errors=True)
+    os.makedirs(comp)
+    subprocess.run(["compact", "/c", comp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if os.stat(comp).st_file_attributes & 0x800:
+        p = os.path.join(comp, "0000.dat")
+        h = winio.Handle(p, write=True, create=True)
+        before = os.stat(p).st_file_attributes & 0x800
+        winio.no_compression(h, p)
+        h.close()
+        check("compressed drive: test files are not compressed", before and not os.stat(p).st_file_attributes & 0x800)
+    else:
+        print("  [--] compressed drive: not checked, this folder's drive can't compress")
+
+
+def unsafe_name_suite(base):
+    """Names on the card must never lead a delete off the card. Only touches folders made here."""
+    print("Deleting: unsafe names on the card")
+    pc = os.path.abspath(os.path.join(base, "pc"))
+    shutil.rmtree(pc, ignore_errors=True)
+    os.makedirs(os.path.join(pc, "canary"))
+    open(os.path.join(pc, "canary", "file.txt"), "w").close()
+    card = os.path.join(pc, "card")
+    os.makedirs(os.path.join(card, "normal", "deep"))
+    open(os.path.join(card, "normal", "deep", "readonly.txt"), "w").close()
+    os.chmod(os.path.join(card, "normal", "deep", "readonly.txt"), 0o444)
+    sim, real, here = make_sim_drive(card, MiB), os.listdir, os.getcwd()
+    drive = os.path.splitdrive(pc)[0]
+    os.chdir(pc)
+    try:
+        for bad in (drive + "canary", drive + "..\\pc\\canary", "..\\canary", "../canary", pc + "\\canary", "..", ".. ", "x:y"):
+            for where in (card, os.path.join(card, "normal", "deep")):
+                os.listdir = lambda p=".": real(p) + ([bad] if os.path.abspath(p) == where else [])
+                try:
+                    engine.wipe_drive(sim)
+                    stopped = False
+                except engine.UnsafeName:
+                    stopped = True
+                finally:
+                    os.listdir = real
+                check(f"name {bad.replace(pc, '<pc>')!r} {'in a folder' if where != card else 'at the top'}: nothing deleted",
+                      stopped and os.path.exists("canary/file.txt") and os.path.exists("card/normal/deep/readonly.txt"))
+        engine.wipe_drive(sim)
+        check("normal names: everything is deleted, also read-only files", real(card) == [])
+    finally:
+        os.chdir(here)
+
+
+def review_quick_suite(base, L):
+    """Quick-test and restore problems found by the first independent review (1.2.1)."""
+    print("Quick test: fixes from the 1.2.1 review")
+    size = engine.QUICK_SAMPLE_SIZE
+
+    # the drive stops storing anything (silently) before the later restore
+    dev, meta = kept_backup(base, L)
+    dev.behaviour = "readonly"
+    ok, msg = engine.restore_backup(meta)
+    check("restore that isn't stored: says so and keeps the saved data", not ok and len(engine.pending_backups()) == 1, msg)
+    dev.behaviour = "healthy"
+    ok, msg = engine.restore_backup(engine.pending_backups()[0])
+    check("...and works once the drive stores data again", ok and not dev.damaged_sectors() and not engine.pending_backups(), msg)
+
+    # a spot with newer data gives a read error the second time
+    for times in (1, 10**9):
+        dev, meta = kept_backup(base, L)
+        p = meta["positions"][5]
+        dev.store[p // 4096] = b"\x07" * 4096
+        real_read, n = dev.read, {"v": 0}
+
+        def read(buf, pos, k):
+            if pos == p and k == size:
+                n["v"] += 1
+                if 2 <= n["v"] < 2 + times:
+                    raise WinIOError(1117, "simulated")
+            return real_read(buf, pos, k)
+        dev.read = read
+        engine.restore_backup(meta)
+        check(f"read error while restoring ({'once' if times == 1 else 'every time'}): newer data is never overwritten",
+              dev.store[p // 4096] == b"\x07" * 4096)
+
+    # spots that couldn't be read when saving are left alone by a later restore too
+    r0, _, _ = run_quick(base, SimVolume(L))
+    p = r0.drive["sample_positions"][7]
+    dev = SimVolume(L, unreadable=[(p, p + size)])
+    dev.deny_after_writes = 1 + 255 + 10
+    run_quick(base, dev)
+    dev.deny_after_writes, dev.unreadable = None, ()
+    ok, msg = engine.restore_backup(engine.pending_backups()[0])
+    check("spot unreadable when saving: never written, also not later", ok and not dev.damaged_sectors() and
+          p // 4096 not in dev.store, msg)
+
+    # one silent misread, on the first or the second read of a spot
+    for which in (1, 2):
+        dev = SimVolume(L)
+        real_read, n = dev.read, {"v": 0}
+
+        def misread(buf, pos, k):
+            real_read(buf, pos, k)
+            if pos == p and k == size:
+                n["v"] += 1
+                if n["v"] == which:
+                    buf.view[8192] ^= 1
+        dev.read = misread
+        r, a, pend = run_quick(base, dev)
+        check(f"one misread while saving (read {which}): the drive keeps its real data", a["kind"] == "pass" and
+              not dev.damaged_sectors() and not pend, f"{a['label']} damaged={len(dev.damaged_sectors())}")
+    dev = SimVolume(L)
+    real_read = dev.read
+
+    def unstable(buf, pos, k):
+        real_read(buf, pos, k)
+        if pos == p and k == size:
+            buf.view[8192:8200] = os.urandom(8)
+    dev.read = unstable
+    r, a, pend = run_quick(base, dev)
+    check("a block that reads differently every time: that spot is never written", a["kind"] == "faulty" and
+          p // 4096 not in dev.store and not dev.damaged_sectors(), a["label"])
+
+    # wrap-around fakes whose size isn't a power of two
+    for real, claimed in ((7.3e9, 64e9), (3.9e9, 128e9), (4 * GiB, 2048 * GiB), (7.5 * GiB, 64 * GiB), (29 * GiB, 128 * GiB)):
+        real, claimed = int(real) // 4096 * 4096, int(claimed) // 4096 * 4096
+        dev = SimVolume(claimed, "wrap", capacity=real)
+        r, a, pend = run_quick(base, dev)
+        check(f"wrap-around, {real / 1e9:.1f} GB sold as {claimed / 1e9:.0f} GB: real size exact, data back",
+              a["kind"] == "fake" and r.alias_period == real and not dev.damaged_sectors() and not pend, r.alias_period)
+
+    # half the failures are write errors, half read errors, all above one point
+    dev = SimVolume(L)
+    rr, ww = dev.read, dev.write
+
+    def bad_read(buf, pos, k):
+        if dev.writes_seen and pos > L // 2 and pos // size % 2:
+            raise WinIOError(1117, "simulated")
+        rr(buf, pos, k)
+
+    def bad_write(buf, pos, k):
+        if k == size and not dev.restoring:
+            dev.writes_seen = True
+            if pos > L // 2 and not pos // size % 2:
+                raise WinIOError(1117, "simulated")
+        ww(buf, pos, k)
+    dev.writes_seen = dev.restoring = False
+    dev.read, dev.write = bad_read, bad_write
+    r, a, _ = run_quick(base, dev)
+    check("mixed read and write errors above one point: 'faulty, possibly fake'", a["label"] == "Faulty, possibly fake" and
+          r.read_errors and r.write_errors and r.error_samples == r.bad_samples,
+          f"{a['label']} r={r.read_errors} w={r.write_errors} e={r.error_samples} b={r.bad_samples}")
+    mixed = dict(r.to_dict(), error_samples=100, read_errors=50, write_errors=50, bad_samples=156,
+                 cells=["good"] * 100 + ["bad"] * 156)
+    check("...also when neither kind is the majority", report.analyse(mixed, None)["kind"] == "faulty")
+
+    # locking: the drive is dismounted only once it is locked, and never forced
+    real_handle, calls = engine.Handle, []
+
+    class Vol:
+        deny = False
+
+        def __init__(self, *a, **k):
+            pass
+
+        def ioctl(self, code, *a):
+            calls.append(code)
+            if self.deny and code == winio.FSCTL_LOCK_VOLUME:
+                raise WinIOError(5, "in use")
+            return struct.pack("<q", L) if code == winio.IOCTL_DISK_GET_LENGTH_INFO else b""
+
+        def close(self):
+            calls.append("close")
+    engine.Handle = Vol
+    try:
+        REAL_LOCK("Z")
+        order = calls.index(winio.FSCTL_LOCK_VOLUME) < calls.index(winio.FSCTL_DISMOUNT_VOLUME)
+        calls.clear()
+        Vol.deny = True
+        try:
+            REAL_LOCK("Z")
+            refused = False
+        except engine.CardInUse:
+            refused = True
+    finally:
+        engine.Handle = real_handle
+    check("drive in use: never dismounted", order and refused and winio.FSCTL_DISMOUNT_VOLUME not in calls and
+          calls[-1] == "close")
+
+
+def window_suite(base, L):
+    """The window's decisions about saved data, without opening a window."""
+    print("Window: saved data and errors")
+    import queue
+    from types import SimpleNamespace as NS
+    from flashtester import app
+    asked, real = [], app.messagebox
+    answers = {"first": False, "second": False}
+    app.messagebox = NS(askyesnocancel=lambda *a, **k: asked.append("offer") or answers["first"],
+                        askyesno=lambda *a, **k: asked.append(k.get("default")) or answers["second"],
+                        showinfo=lambda *a, **k: asked.append("info"), showwarning=lambda *a, **k: None)
+    try:
+        dev, meta = kept_backup(base, L)
+        me = NS(refresh_drives=lambda: None, _start_restore=lambda m: asked.append("restore"))
+        app.App._offer_backups(me)
+        check("'No' to putting data back: asks again (default No), and then keeps it", asked == ["offer", "no"] and
+              len(engine.pending_backups()) == 1, asked)
+        answers["first"] = None
+        app.App._offer_backups(me)
+        check("'Cancel': kept", len(engine.pending_backups()) == 1)
+        d = winio.DriveInfo(letter="Y", partition_length=L, volume_serial=7)
+        saved = dict(meta, serial="", volume_serial=7)
+        real_pending, engine.pending_backups = engine.pending_backups, lambda: [saved]
+        try:
+            check("same drive at another letter without a device serial: still blocked", app.App._pending_for(me, d) and
+                  not app.App._pending_for(me, dataclasses.replace(d, volume_serial=8)))
+        finally:
+            engine.pending_backups = real_pending
+        answers.update(first=False, second=True)
+        app.App._offer_backups(me)
+        check("deleted only after the second question", engine.pending_backups() == [])
+
+        me = NS(events=queue.Queue(), _fit_height=lambda: None, closing=False, n=0,
+                detail_lbl=NS(config=lambda **k: None))
+        me.after = lambda ms, fn: setattr(me, "n", me.n + 1)
+        me._pump = None
+
+        def fail():
+            raise OSError("simulated")
+        me._on_finished = fail
+        me.events.put(("finished", {}))
+        app.App._pump(me)
+        check("an error while showing a result doesn't freeze the window", me.n == 1)
+    finally:
+        app.messagebox = real
+
+
+def second_review_suite(base, L):
+    """Problems found by the second independent review, after the first fixes."""
+    print("Fixes from the second review")
+    import queue
+    from types import SimpleNamespace as NS
+    from flashtester import app
+    f = os.path.join(base, "card")
+    size = engine.QUICK_SAMPLE_SIZE
+    saved_lock, saved_wait = engine._LockedVolume, (engine.BUSY_TRIES, engine.BUSY_WAIT, engine.RETRY_WAIT)
+    engine.BUSY_TRIES, engine.BUSY_WAIT, engine.RETRY_WAIT = 3, 0.01, 0.01
+
+    # ---- quick test: saved data is kept whenever a spot doesn't hold its original data
+    r0, _, _ = run_quick(base, SimVolume(L))
+    pos = r0.drive["sample_positions"]
+    dev = SimVolume(L)
+    dev.flaky = (1, pos[20], "garble")                         # corrupts every write, also the one that restores
+    r, a, pend = run_quick(base, dev)
+    check("failed spot that doesn't take its data back: saved data kept, and the report says so first",
+          a["kind"] == "faulty" and len(pend) == 1 and r.backup_kept and r.restore_problems == 1, f"{a['label']} {len(pend)}")
+    engine.discard_backup(pend[0])
+
+    dev = SimVolume(L)
+    rr, ww, other = dev.read, dev.write, {"on": False, "n": 0}
+
+    def swapped_read(buf, p, n):
+        if other["on"]:
+            buf.view[:n] = b"\x31" * n
+        else:
+            rr(buf, p, n)
+
+    def swapped_write(buf, p, n):
+        other["n"] += other["on"]
+        ww(buf, p, n)
+    dev.read, dev.write = swapped_read, swapped_write
+    real_probe = engine.QuickTest._probe_wraparound
+    engine.QuickTest._probe_wraparound = lambda *x: other.update(on=True)
+    try:
+        r, a, pend = run_quick(base, dev)
+    finally:
+        engine.QuickTest._probe_wraparound = real_probe
+    check("another card by the time the data is put back: nothing is written to it", other["n"] == 0 and len(pend) == 1 and
+          r.backup_kept, f"writes={other['n']} pend={len(pend)}")
+    engine.discard_backup(pend[0])
+
+    # a block of which Windows rewrote one 512-byte piece after the test was interrupted
+    dev, meta = kept_backup(base, L)
+    s = meta["positions"][5] // 4096
+    dev.store[s] = dev.store[s][:512] + b"\x07" * 512 + dev.store[s][1024:]
+    ok, msg = engine.restore_backup(meta)
+    want = dev.original(s)
+    check("part of a test block written over since: only that part is kept, and so is the saved data",
+          dev.store[s] == want[:512] + b"\x07" * 512 + want[1024:] and not ok and len(engine.pending_backups()) == 1, msg)
+    engine.discard_backup(meta)
+
+    # highest spot first, so that a wrap-around fake ends up with its real data
+    dev, order = SimVolume(L), []
+    ww1 = dev.write
+    dev.write = lambda buf, p, n: (order.append(p), ww1(buf, p, n))
+    run_quick(base, dev)
+    check("data is put back from the highest spot to the lowest", order[-256:] == sorted(pos, reverse=True))
+
+    # ---- quick test: reading
+    def reading(change, **kw):
+        d = SimVolume(L, **kw)
+        plain = d.read
+        d.plain, d.seen = plain, {}
+
+        def read(buf, p, n):
+            plain(buf, p, n)
+            d.seen[p, n] = d.seen.get((p, n), 0) + 1
+            change(d, buf, p, n, d.seen[p, n])
+        d.read = read
+        return d
+
+    def one_block(d, buf, p, n, k):
+        if n == 4096 and p == pos[0] and k == 1:
+            buf.view[100] ^= 1
+    dev = reading(one_block)
+    r, a, pend = run_quick(base, dev)
+    check("misread before the write check: never written to the drive", not dev.damaged_sectors() and a["kind"] == "pass", a["label"])
+
+    def flips(d, buf, p, n, k):
+        if p == pos[7] and n == size and p // 4096 not in d.store:
+            for s_ in range(0, n, 4096):
+                buf.view[s_ + 100 + k] ^= 1
+    dev = reading(flips)
+    r, a, pend = run_quick(base, dev)
+    check("a spot with a few wrong bits on every read: never written, not taken for missing memory",
+          pos[7] // 4096 not in dev.store and a["kind"] == "faulty" and not dev.damaged_sectors(), a["label"])
+
+    cache = {}
+
+    def cached(d, buf, p, n, k):                               # a reader that repeats its last read from memory
+        if n != size:
+            return
+        if cache.get("p") == p and not cache.get("w"):
+            buf.view[:n] = cache["d"]
+        elif p == pos[7] and k == 2:
+            buf.view[8192] ^= 1
+        cache.update(p=p, d=bytes(buf.view[:n]), w=False)
+    dev = reading(cached)
+    ww2 = dev.write
+    dev.write = lambda buf, p, n: (cache.update(w=True), ww2(buf, p, n))
+    r, a, pend = run_quick(base, dev)
+    check("misread repeated by the card reader's memory: the drive keeps its real data", not dev.damaged_sectors() and
+          a["kind"] == "pass", f"{a['label']} {len(dev.damaged_sectors())}")
+
+    def glitch(spots, code=0):
+        def change(d, buf, p, n, k):
+            if n == size and p in spots and k == 3:            # the first read after writing
+                if code:
+                    raise WinIOError(code, "simulated")
+                buf.view[8192] ^= 1
+        return change
+    for name, code in (("wrong", 0), ("failed", 1117)):
+        r, a, pend = run_quick(base, reading(glitch({pos[9]}, code)))
+        check(f"quick test: one {name} read that is right the second time: passes, with a note", a["kind"] == "pass" and
+              r.rereads == 1 and any("correctly when tried again" in n for n in r.notes), a["label"])
+    dev = reading(glitch(set(pos[10:14])))
+    r, a, pend = run_quick(base, dev)
+    check("quick test: several such reads: no clear result, data back", a["kind"] == "incomplete" and not pend and
+          not dev.damaged_sectors(), a["label"])
+    r, a, pend = run_quick(base, reading(lambda d, buf, p, n, k: glitch({pos[9]}, 5)(d, buf, p, n, k)))
+    check("quick test: reading blocked part-way: no verdict on the drive", a["kind"] in ("error", "incomplete") and
+          r.error_kind == "blocked" and not r.bad_bytes, a["label"])
+
+    # one misplaced block, at a place the wrap-around check looks at
+    run = {}
+    real_run = engine.QuickTest._run
+
+    def remember(self):
+        run["pat"] = engine.Pattern(self.run_id, size)
+        return real_run(self)
+    engine.QuickTest._run = remember
+    y = pos[200]
+    c = y % (1 << 30)
+
+    def misplaced(d, buf, p, n, k):
+        if n == 4096 and p == c:
+            run["pat"].fill(buf, y, 4096)
+    try:
+        r, a, pend = run_quick(base, reading(misplaced))
+    finally:
+        engine.QuickTest._run = real_run
+    check("quick test: one misplaced block is a fault, not wrap-around", a["kind"] == "faulty" and not a["wrap"], a["label"])
+
+    # ---- saved data that can't be opened just now
+    dev, meta = kept_backup(base, L)
+    asked, real_box = [], app.messagebox
+    app.messagebox = NS(showinfo=lambda *x, **k: asked.append("info"), askyesno=lambda *x, **k: asked.append(k.get("default")) or True,
+                        askyesnocancel=lambda *x, **k: asked.append("offer"), showwarning=lambda *x, **k: asked.append("warning"))
+    me = NS(refresh_drives=lambda: None, _start_restore=lambda m: None)
+
+    def locked_open(path, *x, **k):
+        if str(path).endswith(".json"):
+            raise PermissionError(13, "in use")
+        return open(path, *x, **k)
+    engine.open = locked_open
+    try:
+        app.App._offer_backups(me)
+        blocked = app.App._pending_for(me, winio.DriveInfo(letter="Q"))
+    finally:
+        del engine.open
+    check("saved data in use by another program: not offered for deletion, kept", asked == ["info"] and blocked and
+          engine.pending_backups()[0]["_valid"], asked)
+    with open(meta["_json"], "w") as fh:
+        fh.write("{")
+    asked.clear()
+    app.App._offer_backups(me)
+    check("damaged saved data: deleting it isn't the default", asked == ["no"], asked)
+
+    # ---- the questions before a full test
+    started = []
+    real_thread, real_awake, real_full = app.threading.Thread, app.keep_awake, engine.FullTest
+    app.threading = NS(Thread=lambda **k: NS(start=lambda: None))
+    app.keep_awake = lambda on: None
+    engine.FullTest = lambda d, e, c_, wipe_first: started.append(wipe_first)
+    var = lambda v: NS(get=lambda: v)
+    lab = NS(config=lambda **k: None, pack_forget=lambda: None)
+
+    def press(drive, wipe, answers):
+        asked.clear()
+        started.clear()
+        app.messagebox.askyesno = lambda t_, text, **k: (asked.append((text, k.get("default"))), answers[len(asked) - 1])[1]
+        winio.get_drive_info = lambda letter: drive
+        winio.is_testable_removable = lambda letter: True
+        me_ = NS(busy=lambda: False, _offering=False, selected_drive=lambda: drive, capacity=var(""), _claimed=lambda: None,
+                 drive_problem=lambda d: None, drive_caution=lambda d: None, mode=var("full"), wipe=var(wipe),
+                 _pending_for=lambda d: False, refresh_drives=lambda: None, cancel=threading.Event(), _draw_map=lambda: None,
+                 verdict_lbl=lab, report_btn=lab, phase_lbl=lab, _set_inputs=lambda on: None, brand=var(""), events=queue.Queue())
+        app.App.start(me_)
+        return list(started)
+    files = winio.DriveInfo(letter="Q", entries=["DCIM"], total=10**9)
+    try:
+        check("full test on a drive with files: says to copy them first", press(files, False, [True]) == [False] and
+              "FIRST COPY" in asked[0][0])
+        check("delete all files: asked twice, and No is the default", press(files, True, [True, True]) == [True] and
+              len(asked) == 2 and "PERMANENTLY DELETED" in asked[0][0] and asked[1][1] == "no", asked)
+        check("...No to the second question: nothing starts", press(files, True, [True, False]) == [])
+        unknown = dataclasses.replace(files, entries=[], listed=False)
+        check("files can't be listed: still asked twice", press(unknown, True, [True, True]) == [True] and len(asked) == 2)
+        check("empty drive: nothing to delete", press(dataclasses.replace(files, entries=[]), True, [True]) == [False])
+    finally:
+        app.threading, app.keep_awake, engine.FullTest, app.messagebox = threading, real_awake, real_full, real_box
+    cap = lambda t_: app.App._claimed(NS(capacity=var(t_)))
+    check("capacity: 1,000 is a thousand and 1,5 is one and a half", (cap("1,000"), cap("1.000 GB"), cap("1,5"), cap("128"),
+          cap("0.5")) == (1000, 1000, 1.5, 128, 0.5))
+
+    # ---- deleting all files
+    def wiping(when, then):
+        """Run a full test with 'delete all files' on 20 folders; call then() once `when` of them are gone."""
+        shutil.rmtree(f, ignore_errors=True)
+        for i in range(20):
+            os.makedirs(os.path.join(f, f"d{i:02d}", "sub"))
+        sim, cancel = make_sim_drive(f, 64 * MiB), threading.Event()
+        winio.get_drive_info, winio.is_testable_removable = lambda letter: sim, lambda letter: True
+        winio.device_present = lambda letter: True
+        winio.app_drive_letters = lambda: {"C"}
+        real_rmdir = engine.os.rmdir
+
+        def rmdir(p):
+            real_rmdir(p)
+            if len(os.listdir(f)) == 20 - when and os.path.dirname(p) == f:
+                then(sim, cancel)
+        engine.os.rmdir = rmdir
+        try:
+            return engine.FullTest(sim, lambda *x, **k: None, cancel, wipe_first=True).run(), len(os.listdir(f))
+        finally:
+            engine.os.rmdir = real_rmdir
+    engine._LockedVolume = lambda letter, write=True: NS(close=lambda: None)
+    r, left = wiping(5, lambda sim, cancel: cancel.set())
+    check("cancel while deleting: stops at once, and says some files are gone", r.cancelled and left == 15 and
+          "still on the drive" in report.build_html(r.to_dict()), left)
+    real_guard = engine.FullTest._guard
+    engine.FullTest._guard = lambda self, always=False: real_guard(self, True)
+
+    def swap(sim, cancel):
+        winio.get_drive_info = lambda letter: dataclasses.replace(sim, volume_serial=99)
+    r, left = wiping(5, swap)
+    check("drive swapped while deleting: stops, the other drive isn't touched or filled", left == 15 and not r.tested_bytes and
+          "Another drive" in (r.fatal_error or ""), f"{left} {r.fatal_error}")
+    engine.FullTest._guard = real_guard
+    real_lstat = os.lstat
+    victim = os.path.join(base, "victim2")
+    shutil.rmtree(victim, ignore_errors=True)
+    os.makedirs(victim)
+    open(os.path.join(victim, "keep.txt"), "w").close()
+    shutil.rmtree(f, ignore_errors=True)
+    os.makedirs(f)
+    link = os.path.join(f, "link")
+    make_junction(link, victim)
+
+    def lstat(p, *x, **k):
+        if str(p) == link:
+            raise OSError(1117, "simulated")
+        return real_lstat(p, *x, **k)
+    engine.os.lstat = lstat
+    try:
+        engine._remove_any(link)
+        stopped = False
+    except OSError:
+        stopped = True
+    finally:
+        engine.os.lstat = real_lstat
+    check("can't tell if something is a link: not followed, not deleted", stopped and os.listdir(victim) == ["keep.txt"])
+    os.rmdir(link)
+
+    # ---- full test: reading back
+    def full_reads(change, runner):
+        """Run a full test whose handle calls change(position, count) before each read of test data."""
+        real, seen = engine.FullTest._run, {}
+
+        def run_(self):
+            D = engine.Handle
+            pat = engine.Pattern(self.run_id, engine.FULL_CHUNK)
+
+            class X(D):
+                def read(s_, buf, n):
+                    x = s_.base + s_.pos
+                    if s_.probe or n != engine.FULL_CHUNK:
+                        return super().read(buf, n)
+                    seen[x] = seen.get(x, 0) + 1
+                    act = change(x, seen[x])
+                    if isinstance(act, int) and act:
+                        raise WinIOError(act, "simulated")
+                    super().read(buf, n)
+                    if act:
+                        act(pat, buf, n)
+            engine.Handle = X
+            return real(self)
+        engine.FullTest._run = run_
+        try:
+            return runner()
+        finally:
+            engine.FullTest._run = real
+    healthy = lambda: run_full(f, "healthy")
+    flip = lambda pat, buf, n: buf.view.__setitem__(8192, buf.view[8192] ^ 1)
+    for name, act in (("wrong", flip), ("failed", 1117)):
+        r, a, _ = full_reads(lambda x, k: act if x == 128 * MiB and k == 1 else 0, healthy)
+        check(f"full test: one {name} read that is right the second time: passes, with a note", a["kind"] == "pass" and
+              r.rereads == 1 and any("correctly when tried again" in n for n in r.notes), a["label"])
+        r, a, _ = full_reads(lambda x, k: act if x == 128 * MiB else 0, healthy)
+        check(f"...{name} every time: faulty", a["kind"] == "faulty", a["label"])
+    r, a, _ = full_reads(lambda x, k: flip if x < 64 * MiB and k == 1 else 0, healthy)
+    check("full test: many such reads: no clear result", a["kind"] == "incomplete" and not r.bad_bytes, a["label"])
+    for code, kind in ((33, "files_in_use"), (5, "blocked_full")):
+        r, a, _ = full_reads(lambda x, k: code if x >= 128 * MiB else 0, healthy)
+        check(f"full test: reading blocked by another program (error {code}): not the drive's fault",
+              a["kind"] == "incomplete" and r.error_kind == kind and not r.bad_bytes, a["label"])
+    r, a, _ = full_reads(lambda x, k: 33 if x == 128 * MiB and k < 3 else 0, healthy)
+    check("...for a moment: passes", a["kind"] == "pass", a["label"])
+    engine._LockedVolume = saved_lock
+    r, a, html, _ = full_reads(lambda x, k: (lambda pat, buf, n: pat.fill(buf, x + 512 * MiB, n)) if x == GiB else 0,
+                               lambda: run_early(base, "healthy"))
+    check("full test: one misplaced piece is a fault, not wrap-around", a["label"] == "Faulty" and not a["wrap"] and
+          r.alias_period, a["label"])
+
+    r, a, _ = run_full(f, "healthy", hook=raising("write", 100 * MiB, 19))
+    check("drive makes itself write-protected part-way: faulty, and what was written is checked", a["kind"] == "faulty" and
+          a["write_stop"] and r.tested_bytes == 100 * MiB, f"{a['label']} {r.tested_bytes}")
+    r, a, _ = run_full(f, "healthy", hook=raising("write", 0, 19))
+    check("write-protected from the start: not tested", a["kind"] == "error" and "write-protected" in r.fatal_error, a["label"])
+    r, a, left = run_full(f, "disconnect")
+    check("unplugged: says the test folder may still be there", any(engine.TEST_DIR in n for n in r.notes), r.notes)
+    r, a, html, _ = run_early(base, "discard", capacity=64 * MiB, cursor=2 * GiB, in_use=True)
+    check("small fake, test data not at the start: 'possibly fake', not 'not saving data'",
+          a["label"] == "Faulty, possibly fake", a["label"])
+    engine.BUSY_TRIES, engine.BUSY_WAIT, engine.RETRY_WAIT = saved_wait
+
+    # ---- verdicts
+    d = dict(letter="Z", total=32 * 10**9, disk_size=32 * 10**9, partition_length=32 * 10**9)
+    ok_ = dict(engine.TestResult(mode="full", drive={}).to_dict(), drive=d, completed=True, cells=["good"] * 128)
+    tiny = dict(ok_, existing_bytes=30 * 10**9, planned_bytes=19 * 10**8, tested_bytes=19 * 10**8, first_bad_offset=18 * 10**8,
+                bad_bytes=10**8)
+    check("nearly full drive that loses 0.3% of itself: a fault, not fake capacity", report.analyse(tiny, None)["kind"] == "faulty" and
+          "a few percent of the drive" in report.build_html(tiny), report.analyse(tiny, None)["label"])
+    small_fs = dict(ok_, drive=dict(d, total=512 * 10**6), planned_bytes=45 * 10**7, tested_bytes=45 * 10**7)
+    page = report.build_html(small_fs)
+    check("file system much smaller than the drive: only 'passed for the part tested'",
+          report.analyse(small_fs, None)["kind"] == "partial_pass" and "0.51 GB of the 32.00 GB" in page)
+    check("...and the window warns first", winio.DriveInfo(letter="Z", total=512 * 10**6, disk_size=32 * 10**9,
+                                                             partition_length=32 * 10**9).partly_covered)
+
+    # ---- text from the drive and the user
+    nasty = dict(ok_, drive=dict(d, vendor="<b>v", product="<script>p", label="<i>l"), notes=["<img src=x>"],
+                 tested_bytes=31 * 10**9, planned_bytes=31 * 10**9)
+    page = report.build_html(nasty, "<u>brand", None)
+    check("text from the drive and the user is escaped", not any(t_ in page for t_ in ("<b>v", "<script", "<i>l", "<img", "<u>brand")))
+    out = os.path.join(base, "private")
+    shutil.rmtree(out, ignore_errors=True)
+    real_pdf, report.html_to_pdf = report.html_to_pdf, lambda h, p: False
+    try:
+        report.save_report(dict(nasty, started="2026-12-06T10:00:00", drive=dict(d, label="MYNAME", volume_serial=987654321,
+                                serial="SECRET")), "", None, folder=out)
+    finally:
+        report.html_to_pdf = real_pdf
+    raw = "".join(open(os.path.join(out, "Raw data", n), encoding="utf-8").read() for n in os.listdir(os.path.join(out, "Raw data")))
+    check("raw data leaves out the label and both serials", raw and not any(t_ in raw for t_ in ("MYNAME", "987654321", "SECRET")))
+
+    # ---- administrator
+    shown, real_admin, real_alert = [], winio.is_admin, app._alert
+    winio.is_admin, app._alert = lambda: True, shown.append
+    try:
+        app.main([])
+    finally:
+        winio.is_admin, app._alert = real_admin, real_alert
+    check("started as administrator: refuses", len(shown) == 1 and "not as administrator" in shown[0])
+
+
+def third_review_suite(base, L):
+    """Problems found by the third independent review, after the second fixes."""
+    print("Fixes from the third review")
+    f = os.path.join(base, "card")
+    saved_lock, saved_wait = engine._LockedVolume, (engine.BUSY_TRIES, engine.BUSY_WAIT, engine.RETRY_WAIT)
+    engine.BUSY_TRIES, engine.BUSY_WAIT, engine.RETRY_WAIT = 3, 0.01, 0.01
+    r0, _, _ = run_quick(base, SimVolume(L))
+    pos, size = r0.drive["sample_positions"], engine.QUICK_SAMPLE_SIZE
+
+    def acting(before=None, after=None, **kw):
+        """A drive that calls before(d, op, p, n, k) (may raise) and after(d, buf, p, n, k) (may change what was read).
+        k counts reads or writes of that place."""
+        d = SimVolume(L, **kw)
+        rd, wr, seen = d.read, d.write, {}
+        d.total = 0                                            # writes so far
+
+        def count(op, p, n):
+            seen[op, p, n] = seen.get((op, p, n), 0) + 1
+            return seen[op, p, n]
+
+        def read(buf, p, n):
+            k = count("read", p, n)
+            if before:
+                before(d, "read", p, n, k)
+            rd(buf, p, n)
+            if after:
+                after(d, buf, p, n, k)
+
+        def write(buf, p, n):
+            k = count("write", p, n)
+            d.total += 1
+            if before:
+                before(d, "write", p, n, k)
+            wr(buf, p, n)
+        d.read, d.write = read, write
+        return d
+
+    def once(op, p0, k0, code=1117):
+        def before(d, o, p, n, k):
+            if o == op and p == p0 and k == k0 and n == size:
+                raise WinIOError(code, "simulated")
+        return before
+
+    # ---- one glitch must not condemn a drive, wherever it happens
+    for what, op, k in (("saving", "read", 1), ("reading again", "read", 2), ("writing", "write", 1)):
+        dev = acting(once(op, pos[9], k))
+        r, a, pend = run_quick(base, dev)
+        check(f"quick test: one error while {what}, fine when tried again: passes, with a note", a["kind"] == "pass" and
+              any("tried again" in n for n in r.notes) and not pend and not dev.damaged_sectors(), f"{a['label']} {r.notes}")
+    dev = acting(lambda d, o, p, n, k: once("write", pos[9], k)(d, o, p, n, k) if d.total < 300 else None)
+    r, a, pend = run_quick(base, dev)
+    check("...writing fails every time: faulty", a["kind"] == "faulty" and r.write_errors == 1, a["label"])
+    for op in ("open", "create"):
+        r, a, _ = run_full(f, "healthy", hook=raising(op, 128 * MiB, 1117, times=1))
+        check(f"full test: one error where a test file fails to {op}: passes", a["kind"] == "pass", a["label"])
+        r, a, _ = run_full(f, "healthy", hook=raising(op, 128 * MiB, 1117))
+        check("...every time: faulty", a["kind"] == "faulty", a["label"])
+
+    # ---- the write check is also a write
+    dev = SimVolume(L)
+    dev.flaky = (0, pos[0], "garble")
+    r, a, pend = run_quick(base, dev, cancel_phase="Writing")
+    check("write check stored garbage, then cancelled: saved data kept", dev.damaged_sectors() and len(pend) == 1, len(pend))
+    if pend:
+        dev.flaky = None
+        ok, msg = engine.restore_backup(pend[0])
+        check("...and put back later once the drive works again", ok and not dev.damaged_sectors(), msg)
+
+    # ---- saved data for a corrupted spot can be put back later
+    dev = SimVolume(L)
+    dev.flaky = (1, pos[20], "garble")
+    r, a, pend = run_quick(base, dev)
+    dev.flaky = None
+    ok, msg = engine.restore_backup(pend[0])
+    check("corrupted spot: put back once the drive works again", ok and not dev.damaged_sectors() and
+          not engine.pending_backups(), msg)
+    for m in engine.pending_backups():
+        engine.discard_backup(m)
+    dev = SimVolume(L)
+    dev.flaky = (1, pos[20], "garble")
+    r, a, pend = run_quick(base, dev)
+    dev.flaky = None
+    new = b"new file" * 512                                    # the user saved something there since
+    dev.store[pos[20] // 4096 + 3] = new
+    ok, msg = engine.restore_backup(pend[0])
+    check("...but not over data that arrived since", dev.store[pos[20] // 4096 + 3] == new and not ok and
+          len(engine.pending_backups()) == 1, msg)
+    for m in engine.pending_backups():
+        engine.discard_backup(m)
+
+    # ---- the drive's memory repeats what was just written, but it stored nothing
+    dev = SimVolume(L)
+    last, rd, wr = {}, dev.read, dev.write
+
+    def buffered_read(buf, p, n):
+        rd(buf, p, n)
+        if last.get("p") == p and last["n"] == n:
+            buf.view[:n] = last["d"]
+        last.clear()
+
+    def buffered_write(buf, p, n):
+        dev.total = getattr(dev, "total", 0) + 1
+        if dev.total <= 1 + 256 + 100:
+            return wr(buf, p, n)
+        last.update(p=p, n=n, d=bytes(buf.view[:n]))
+    dev.read, dev.write = buffered_read, buffered_write
+    r, a, pend = run_quick(base, dev)
+    check("drive stops storing while its data is put back, but repeats it from memory: saved data kept",
+          dev.damaged_sectors() and len(pend) == 1, f"{len(dev.damaged_sectors())} {len(pend)}")
+    for m in pend:
+        engine.discard_backup(m)
+
+    # ---- a drive that locks itself part-way
+    def locks_after(n_):
+        def before(d, o, p, n, k):
+            if o == "write" and d.total > n_:
+                raise WinIOError(19, "The media is write protected")
+        return before
+    r, a, pend = run_quick(base, acting(locks_after(101)))
+    check("quick test: drive makes itself write-protected while writing: faulty, saved data kept", a["kind"] == "faulty" and
+          len(pend) == 1 and any("made itself write-protected" in n for n in r.notes), f"{a['label']} {r.fatal_error}")
+    check("...and the report doesn't claim every spot was checked", r.checked_samples == 100 and
+          "stopped after checking 100 of 256 spots" in report.build_html(r.to_dict()), r.checked_samples)
+    for m in pend:
+        engine.discard_backup(m)
+    r, a, pend = run_quick(base, acting(locks_after(1 + 256 + 10)))
+    check("...while its data is put back: faulty, not passed", a["kind"] == "faulty" and len(pend) == 1, a["label"])
+    for m in pend:
+        engine.discard_backup(m)
+    r, a, pend = run_quick(base, acting(once("write", pos[9], 1, 19)))
+    check("quick test: 'write-protected' once, fine when tried again: passes, with a note", a["kind"] == "pass" and not pend and
+          r.rereads == 1, a["label"])
+    for op in ("write", "create"):
+        r, a, _ = run_full(f, "healthy", hook=raising(op, 128 * MiB, 19, times=1))
+        check(f"full test: the same ({op})", a["kind"] == "pass" and r.rereads == 1, a["label"])
+    r, a, pend = run_quick(base, acting(locks_after(0)))
+    check("...from the start: not tested", a["kind"] == "error" and not pend, a["label"])
+
+    # ---- missing memory that changes a little on every read
+    def shimmer(d, buf, p, n, k):
+        if p >= 3 * GiB:
+            for s_ in range(0, n, 4096):
+                buf.view[s_:s_ + 4096] = b"\xff" * 4096
+                buf.view[s_ + (k * 7 + s_ // 4096) % 4000] = k % 250
+    dev = acting(after=shimmer, behaviour="discard", capacity=3 * GiB)
+    r, a, pend = run_quick(base, dev)
+    page = report.build_html(r.to_dict())
+    check("missing memory that isn't steady: no errors invented", r.error_samples == 0 and not r.read_errors and
+          "reported errors" not in page and a["label"] == "Not genuine (fake capacity)", f"{a['label']} {r.error_samples} {r.read_errors}")
+
+    # ---- cancelling while the names are checked
+    real_list, real_link, real_dir = os.listdir, engine._is_link, os.path.isdir
+    calls = []
+
+    def stop():
+        if len(calls) > 10:
+            raise engine.Cancelled()
+    os.listdir = lambda p: (calls.append(p), ["a", "b"] if len(calls) < 2000 else [])[1]
+    engine._is_link, os.path.isdir = (lambda p: False), (lambda p: True)
+    try:
+        engine.wipe_drive(make_sim_drive(f, GiB), None, stop)
+    except engine.Cancelled:
+        pass
+    except OSError:
+        pass
+    finally:
+        os.listdir, engine._is_link, os.path.isdir = real_list, real_link, real_dir
+    check("cancelling works while names are being checked", len(calls) < 20, len(calls))
+
+    # ---- verdicts
+    engine._LockedVolume = saved_lock
+    d = dict(letter="Z", total=32 * 10**9, disk_size=32 * 10**9, partition_length=32 * 10**9)
+    ok_ = dict(engine.TestResult(mode="full", drive={}).to_dict(), drive=d, completed=True, cells=["good"] * 128)
+    w = dict(ok_, planned_bytes=29 * 10**9, tested_bytes=29 * 10**9, existing_bytes=3 * 10**9, bad_bytes=21 * 10**9,
+             first_bad_offset=0, aliased_sectors=5_000_000, alias_period=5 * 10**9, alias_distances=[[8 * 10**9, 9], [5 * 10**9, 3]])
+    check("wrap-around fake with files between the places: still not genuine", report.analyse(w, None)["kind"] == "fake",
+          report.analyse(w, None)["label"])
+    w = dict(ok_, planned_bytes=16 * 10**9, tested_bytes=16 * 10**9, existing_bytes=15 * 10**9, bad_bytes=4 * 10**6,
+             first_bad_offset=10**9, aliased_sectors=1000, alias_period=10**9, alias_distances=[[10**9, 1000]])
+    check("one misplaced piece on a half-full drive: still only a fault", report.analyse(w, None)["kind"] == "faulty",
+          report.analyse(w, None)["label"])
+    big = dict(d, total=128 * 10**9, disk_size=128 * 10**9, partition_length=128 * 10**9)
+    full = dict(ok_, drive=big, existing_bytes=1245 * 10**8, planned_bytes=34 * 10**8, tested_bytes=34 * 10**8,
+                first_bad_offset=28 * 10**8, bad_bytes=6 * 10**8)
+    page = report.build_html(full)
+    check("nearly full drive losing all from one point on: the report doesn't rule out a fake",
+          report.analyse(full, None)["label"] == "Faulty, possibly fake" and "rather than a fake" not in page and
+          "not in one block" not in page and "from one point in the free space" in page,
+          report.analyse(full, None)["label"])
+    r, a, pend = run_quick(base, acting(once("read", pos[9], 3)))
+    check("a pass after a failed read doesn't claim there were no errors",
+          "No errors were reported" not in report.build_html(r.to_dict()), a["label"])
+    engine.BUSY_TRIES, engine.BUSY_WAIT, engine.RETRY_WAIT = saved_wait
+    engine._LockedVolume = saved_lock
 
 
 def small_card_suite(base):
@@ -1105,7 +2037,24 @@ def edge_handoff_suite(base):
     check("half-written PDF isn't taken as done", report._pdf_complete(html_path) is None)
 
 
+def label_checks():
+    """A drive that works but is smaller than the label the user typed in."""
+    d = dict(letter="Z", total=32 * 10**9, disk_size=32 * 10**9, partition_length=32 * 10**9)
+    ok = dict(engine.TestResult(mode="full", drive={}).to_dict(), drive=d, completed=True, tested_bytes=31 * 10**9,
+              planned_bytes=31 * 10**9, cells=["good"] * 128)
+    a, page = report.analyse(ok, 128), report.build_html(ok, "Sim", 128)
+    check("works, but smaller than its label: says so", a["label"] == "Passed, but smaller than its label" and
+          "The label says 128 GB" in page and "can be used normally" not in page, a["label"])
+    a, page = report.analyse(ok, 32), report.build_html(ok, "Sim", 32)
+    check("right label: a plain pass", a["label"] == "Passed" and "The label says" not in page, a["label"])
+    wrap = dict(ok, bad_bytes=20 * 10**9, first_bad_offset=0, aliased_sectors=5 * 10**6, alias_period=11 * 10**9,
+                existing_bytes=5 * 10**9)
+    check("wrap-around fake with files on it: says they were probably overwritten",
+          "have probably been overwritten" in report.build_html(wrap, "Sim", None))
+
+
 def report_suite():
+    label_checks()
     print("Report")
     base = dict(mode="full", started="2026-12-05T10:00:00", finished="2026-12-05T11:00:00", completed=True,
                 cancelled=False, disconnected=False, fatal_error=None, tested_bytes=1 * GiB, good_bytes=GiB,
@@ -1192,6 +2141,10 @@ if __name__ == "__main__":
         full_suite(work)
         for k, v in originals.items():
             setattr(winio, k, v)
+        review_full_suite(work)
+        for k, v in originals.items():
+            setattr(winio, k, v)
+        unsafe_name_suite(work)
         early_suite(work)
         for k, v in originals.items():
             setattr(winio, k, v)

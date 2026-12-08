@@ -33,7 +33,10 @@ DISCONNECT_ERRORS = {
     55,    # ERROR_DEV_NOT_EXIST
     433,   # ERROR_NO_SUCH_DEVICE
     1006,  # ERROR_FILE_INVALID (volume was dismounted or changed underneath us)
+    1110,  # ERROR_MEDIA_CHANGED
+    1112,  # ERROR_NO_MEDIA_IN_DRIVE
     1167,  # ERROR_DEVICE_NOT_CONNECTED
+    1617,  # ERROR_DEVICE_REMOVED
 }
 
 IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400
@@ -46,6 +49,7 @@ FSCTL_UNLOCK_VOLUME = 0x0009001C
 FSCTL_DISMOUNT_VOLUME = 0x00090020
 FSCTL_ALLOW_EXTENDED_DASD_IO = 0x00090083
 FSCTL_GET_RETRIEVAL_POINTERS = 0x00090073
+FSCTL_SET_COMPRESSION = 0x0009C040
 
 INVALID_HANDLE = ctypes.c_void_p(-1).value
 
@@ -171,6 +175,18 @@ def _query_handle(path: str):
     return obj
 
 
+def no_compression(h: Handle, path: str) -> None:
+    """Make sure Windows doesn't compress a new test file, as it does in a compressed folder (NTFS). It would
+    ignore FILE_FLAG_NO_BUFFERING, so the data could be read back from the PC's memory instead of the drive."""
+    attrs = k32.GetFileAttributesW(ctypes.c_wchar_p(path))
+    if attrs != -1 and attrs & 0x800:                  # FILE_ATTRIBUTE_COMPRESSED
+        try:
+            h.ioctl(FSCTL_SET_COMPRESSION, 0, struct.pack("<H", 0))
+        except WinIOError as e:
+            raise RuntimeError("The drive compresses its files and this could not be turned off, so the test would "
+                               "not be reliable. Turn off compression in the drive's Properties and try again.") from e
+
+
 def file_place(path: str, offset: int = 0) -> int | None:
     """Where on its volume a byte of a file is stored, in bytes from the start of the file area. None if unknown."""
     spc, bps, free, total = (wt.DWORD() for _ in range(4))
@@ -218,6 +234,11 @@ class DriveInfo:
     bus: str = ""
     volume_serial: int = 0              # the file system's serial number (changes when reformatted)
     entries: list[str] = field(default_factory=list)   # top-level files/folders
+    listed: bool = True                 # False: the files could not be listed, so there may be some
+
+    @property
+    def has_files(self) -> bool:
+        return bool(self.entries) or not self.listed
 
     def same_card(self, other: "DriveInfo | None") -> bool:
         """True if `other` (read again later) is still the card these details describe. Card readers
@@ -236,10 +257,15 @@ class DriveInfo:
         return " ".join(p for p in (self.vendor, self.product) if p).strip() or "Unknown device"
 
     @property
+    def reach(self) -> int | None:
+        """Bytes Windows can use through this drive letter. The file system can be smaller than its partition."""
+        return min(self.partition_length, self.total or self.partition_length) if self.partition_length else None
+
+    @property
     def coverage(self) -> float | None:
         """Share of the whole device that this drive letter covers (None if unknown)."""
         if self.disk_size and self.partition_length:
-            return self.partition_length / self.disk_size
+            return self.reach / self.disk_size
         return None
 
     @property
@@ -312,7 +338,7 @@ def get_drive_info(letter: str) -> DriveInfo | None:
     try:
         info.entries = sorted(clean_text(e) for e in os.listdir(root) if e.lower() != "system volume information")
     except OSError:
-        pass
+        info.listed = False
 
     vol = _query_handle(f"\\\\.\\{letter}:")
     if vol:

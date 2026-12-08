@@ -1,7 +1,8 @@
 """Test engine. Two modes:
 
 * FullTest  - fills all free space with files of stamped data, then reads every
-              byte back. Exact, safe for existing files, slow. Samples what it has
+              byte back. Exact, slow, and doesn't change existing files itself (some
+              fakes overwrite them, see S4 in docs/SPEC.md). Samples what it has
               written along the way, and stops filling once much of it is gone.
 * QuickTest - as the signed-in user, locks the volume and tests ~256 spots
               spread over the whole card, saving and restoring the original data
@@ -55,6 +56,15 @@ STOP_SHARE = 0.25                      # stop filling when at least this share i
 STOP_BYTES = 1024 * 1024 * 1024        # ...and at least this much (a small bad patch must not end the test)
 START_SLACK = 64 * 1024 * 1024         # test data this close to the start of the free space counts as at the start
 
+ERROR_ACCESS_DENIED = 5
+DISK_FULL_ERRORS = (winio.ERROR_HANDLE_DISK_FULL, winio.ERROR_DISK_FULL)
+# Access denied, file in use, part of a file locked: other software or a setting, never a fault of the drive.
+NOT_THE_DRIVE = (ERROR_ACCESS_DENIED, 32, 33)
+BUSY_TRIES, BUSY_WAIT = 15, 2.0        # a test file in use by another program: how often and long (s) to wait
+RETRY_WAIT = 1.0                       # pause (s) before a failed write is tried again
+REREAD_MAX = 64                        # wrong or failed reads are tried again until this many have proved real
+SHAKY = 4                              # this many places that needed a second read: no clear result
+
 Event = Callable[..., None]
 
 
@@ -82,6 +92,44 @@ class WritesDeniedByPolicy(RuntimeError):
                          "whoever manages this computer, or test the drive on another one.")
 
 
+class FullTestBlocked(RuntimeError):
+    error_kind = "blocked_full"
+
+    def __init__(self):
+        super().__init__("Windows did not let the app use its test files on the drive. This is usually security "
+                         "software (antivirus or ransomware protection) or a setting on this computer, so it isn't "
+                         "counted against the drive.")
+
+
+class TestFilesInUse(RuntimeError):
+    error_kind = "files_in_use"
+
+    def __init__(self):
+        super().__init__("Another program kept one of the test files open, so the test could not finish. This isn't "
+                         "counted against the drive.")
+
+
+class SpaceTaken(RuntimeError):
+    error_kind = "space_taken"
+
+    def __init__(self, written: int, planned: int):
+        super().__init__(f"The drive ran out of space after {winio.fmt_gb(written)}, although {winio.fmt_gb(planned)} "
+                         "was free when the test began. Something else may have saved files to the drive, or its record "
+                         "of free space is wrong. The rest was not tested.")
+
+
+class Shaky(RuntimeError):
+    def __init__(self, n: int):
+        super().__init__(f"{n} times, writing or reading went wrong once and worked correctly when tried again, so the test "
+                         "has no clear result. The connection or the drive may be unreliable: try another USB port or "
+                         "card reader and run the test again.")
+
+
+REREAD_NOTE = ("{} time(s), writing or reading went wrong once and worked correctly when tried again. A loose connection can "
+               "cause that. If "
+               "it happens again with another USB port or card reader, the drive may be failing.")
+
+
 def _error_text(e: BaseException) -> str:
     """Plain text for an error, never empty: an empty message must not look like a clean finish."""
     return winio.describe(e) or f"The test stopped because of an unexpected error ({type(e).__name__})."
@@ -106,10 +154,12 @@ class TestResult:
     cancelled: bool = False
     disconnected: bool = False
     fatal_error: str | None = None
-    error_kind: str = ""                       # "blocked" (security software), "in_use" (card busy), or ""
+    error_kind: str = ""                       # the error_kind of the exception that ended the test, or ""
     planned_bytes: int = 0                     # bytes the test set out to cover (the map's full width)
     existing_bytes: int = 0                    # full mode: space already used by files when the test began
     writes_ignored: bool = False               # the card returned unchanged content after being written
+    at_start: bool = True                      # full mode: Windows put the test data at the start of the free space
+    rereads: int = 0                           # times that writing or reading went wrong, but not when tried again
     unchanged_sectors: int = 0                 # failed sectors that still held their pre-test content
     checks: int = 0                            # full mode: checks done while the drive was being filled
     check_written: int = 0                     # last such check: bytes written by then, spots read, spots lost
@@ -139,6 +189,8 @@ class TestResult:
     checked_samples: int = 0
     bad_samples: int = 0
     unreadable_samples: int = 0
+    unsteady_samples: int = 0                  # quick mode: spots that read differently each time, so never written
+    error_samples: int = 0                     # quick mode: spots with a write error, a read error or both
     restore_problems: int = 0
     backup_kept: bool = False                  # quick test: original data still saved on this PC
     cells: list[str] = field(default_factory=list)
@@ -240,6 +292,14 @@ class _Base:
         if code in winio.DISCONNECT_ERRORS or not self.device_alive():
             raise DeviceDisconnected() from e
 
+    def _write_error(self, e: OSError, last: bool) -> None:
+        """io_error() for a write that is tried again. "Write-protected" can be a glitch too, such as a loose lock switch."""
+        try:
+            self.io_error(e)
+        except WriteProtected:
+            if last:
+                raise
+
     def run(self) -> TestResult:
         self.res.started = datetime.now().isoformat(timespec="seconds")
         try:
@@ -270,8 +330,8 @@ def _is_link(path: str) -> bool:
     the card could point anywhere on the PC."""
     try:
         st = os.lstat(path)
-    except OSError:
-        return False
+    except FileNotFoundError:
+        return False                           # any other error is raised: it could be a link
     return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
 
 
@@ -283,24 +343,73 @@ def _remove_link(path: str) -> None:
         os.unlink(path)
 
 
-def _remove_any(path: str) -> None:
-    """Delete a file, folder tree or link on the card without following links."""
-    if _is_link(path):
-        _remove_link(path)
-    elif os.path.isdir(path):
-        shutil.rmtree(path, onerror=_force_remove)
-    elif os.path.lexists(path):
-        _force_remove(os.remove, path, None)
+class UnsafeName(RuntimeError):
+    def __init__(self):
+        super().__init__("The drive holds a file or folder with a name that Windows doesn't allow. Such a name can be "
+                         "a fault, or a trick to make programs delete files on the PC, so the app stopped deleting. "
+                         "If you want to empty the drive, format it in Windows instead (this erases everything on it).")
 
 
-def wipe_drive(drive: winio.DriveInfo, log: Event | None = None) -> None:
-    """Delete everything at the root of the card except System Volume Information."""
+def _child(folder: str, name: str) -> str:
+    """The path of something in a folder on the card. Names come from the card, so they are untrusted: one such as
+    "C:Documents" or "..\\x" would make os.path.join, or Windows, point somewhere else entirely."""
+    if not name.rstrip(" .") or any(c in name for c in "\\/:\0"):
+        raise UnsafeName()
+    return os.path.join(folder, name)
+
+
+def _remove_any(path: str, guard: Callable[[], None] | None = None) -> None:
+    """Delete a file, folder tree or link on the card without following links or leaving the folder. (Not
+    shutil.rmtree: it joins names from the card without checking them.) guard is called before each step, and
+    raises to stop."""
+    todo = [(path, False)]
+    while todo:
+        if guard:
+            guard()
+        p, emptied = todo.pop()
+        try:
+            if emptied:
+                _force_remove(os.rmdir, p)
+            elif _is_link(p):
+                _remove_link(p)
+            elif os.path.isdir(p):
+                todo.append((p, True))
+                todo += [(_child(p, name), False) for name in os.listdir(p)]
+            elif os.path.lexists(p):
+                _force_remove(os.remove, p)
+        except FileNotFoundError:
+            pass
+
+
+def _check_names(top: str, guard: Callable[[], None] | None = None) -> None:
+    """Refuse a card with unsafe names before anything on it is deleted. (They are checked again when deleting.)"""
+    todo = [top]
+    while todo:
+        folder = todo.pop()
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for name in names:
+            if guard:
+                guard()
+            p = _child(folder, name)
+            try:
+                if not _is_link(p) and os.path.isdir(p):
+                    todo.append(p)
+            except OSError:
+                pass                           # raised again when it is to be deleted
+
+
+def wipe_drive(drive: winio.DriveInfo, log: Event | None = None, guard: Callable[[], None] | None = None) -> None:
+    """Delete everything at the root of the card except System Volume Information. guard: see _remove_any."""
     root = drive.root
+    _check_names(root, guard)
     for name in os.listdir(root):
         if name.lower() == "system volume information":
             continue
         try:
-            _remove_any(os.path.join(root, name))
+            _remove_any(_child(root, name), guard)
         except OSError as e:
             # Without the file's name: it belongs to the card's owner and would end up in the report.
             reason = (e.strerror or "unknown error").rstrip(".")
@@ -309,11 +418,8 @@ def wipe_drive(drive: winio.DriveInfo, log: Event | None = None) -> None:
         log("log", text="Deleted existing files on the drive.")
 
 
-def _force_remove(func, path, exc):
-    """rmtree error handler: clear read-only and retry a delete. Anything else (such as rmtree
-    refusing to follow a link) is raised, never ignored."""
-    if func not in (os.remove, os.unlink, os.rmdir):
-        raise exc[1] if isinstance(exc, tuple) and exc[1] else OSError(f"Could not delete {path}")
+def _force_remove(func, path):
+    """Delete a file or empty folder, also if it is marked read-only."""
     if not _is_link(path):
         try:
             os.chmod(path, 0o666, follow_symlinks=False)
@@ -329,34 +435,68 @@ class FullTest(_Base):
         super().__init__(drive, on_event, cancel)
         self.wipe_first = wipe_first
         self.dir = os.path.join(drive.root, TEST_DIR)
+        self._looked = 0.0
+
+    def device_alive(self) -> bool:
+        # Another card at the same letter means this one has gone.
+        if not super().device_alive():
+            return False
+        now = winio.get_drive_info(self.drive.letter)
+        return now is not None and now.volume_serial == self.drive.volume_serial
+
+    def _guard(self, always: bool = False):
+        """While deleting: stop if the user cancelled, or if this is no longer the confirmed drive."""
+        self.check_cancel()
+        if not always and time.monotonic() - self._looked < 0.3:
+            return
+        now = winio.get_drive_info(self.drive.letter)
+        if now is None:
+            raise DeviceDisconnected()
+        if not self.drive.same_card(now):
+            raise RuntimeError(f"Another drive is now in {self.drive.letter}:, so the test was stopped. Insert the drive "
+                               "you want to test and start again.")
+        self._looked = time.monotonic()
 
     def _run(self):
         res = self.res
         self._own_dir = False
+        self._stopped: RuntimeError | None = None      # why filling ended early, if it wasn't the drive
+        self._lost_spots: set[int] = set()
         try:
             try:
                 # The card may have been swapped, or the letter reused, since the user confirmed.
                 now = winio.get_drive_info(self.drive.letter)
                 if now is None:
                     raise DeviceDisconnected()
-                if not self.drive.same_card(now) or not winio.is_testable_removable(self.drive.letter):
+                if not self.drive.same_card(now) or not winio.is_testable_removable(self.drive.letter) \
+                        or self.drive.letter in winio.app_drive_letters():
                     raise RuntimeError(f"Drive {self.drive.letter}: is no longer the drive you confirmed, so "
                                        "nothing was deleted or changed. Check the drive and start the test again.")
                 if self.wipe_first:
                     self.phase("Deleting existing files", 0)
-                    wipe_drive(self.drive, self.emit)
+                    try:
+                        wipe_drive(self.drive, self.emit, self._guard)
+                    except Cancelled:
+                        res.notes.append("The test was stopped while files were being deleted. Those deleted before that "
+                                         "are gone; the rest are still on the drive.")
+                        raise
                 self._reset_allocation()
+                self._guard(always=True)
                 self._own_dir = True             # from here on, the test folder is this run's to tidy up
                 _remove_any(self.dir)
                 os.mkdir(self.dir)               # fails if anything appeared there meanwhile
                 self._check_test_dir()
             except OSError as e:
                 self.io_error(e)
+                if _access_denied(e):
+                    raise self._blocked() from e
                 raise
 
             fresh = winio.get_drive_info(self.drive.letter)
             if fresh is None:
                 raise DeviceDisconnected()
+            if not self.drive.same_card(fresh):
+                self._guard(always=True)         # raises, unless it was only misread
             if fresh.write_protected:
                 raise WriteProtected()
             res.drive = asdict(fresh)
@@ -376,6 +516,16 @@ class FullTest(_Base):
                 return
             files = self._write(total)
             self._verify(files)
+            if self._stopped:
+                # Something other than the drive ended the filling. What was found wrong still counts, but
+                # finding nothing wrong in part of the space isn't a pass.
+                if not res.bad_bytes:
+                    raise self._stopped
+                res.notes.append(str(self._stopped))
+            if res.rereads:
+                if res.rereads >= SHAKY and not res.bad_bytes and not res.write_errors:
+                    raise Shaky(res.rereads)
+                res.notes.append(REREAD_NOTE.format(res.rereads))
             if res.stopped_early and not res.bad_bytes:
                 raise RuntimeError("Data that could not be read while the drive was being filled was fine when it was "
                                    "read again, so the test has no clear result. The connection may be unreliable: "
@@ -384,15 +534,78 @@ class FullTest(_Base):
             for attempt in range(3 if self._own_dir else 0):
                 if attempt == 0:
                     self.emit("phase", name="Removing test files", total=0)
+                    now = winio.get_drive_info(self.drive.letter)
+                    if now is None:
+                        res.notes.append(f"The drive may still have a folder named {TEST_DIR}, which takes up space. You "
+                                         "can delete it.")
+                        break
+                    if not self.drive.same_card(now):
+                        res.notes.append(f"Another drive is now in {self.drive.letter}:, so nothing on it was changed. "
+                                         f"The tested drive may still have a folder named {TEST_DIR}. You can delete it.")
+                        break
                 try:
                     _remove_any(self.dir)
                     break
-                except OSError as e:
+                except (OSError, UnsafeName) as e:
                     if not self.device_alive() or attempt == 2:
                         res.notes.append(f"The test folder {TEST_DIR} could not be removed from the drive "
                                          f"({winio.describe(e)}). You can delete it yourself.")
                         break
                     time.sleep(1)
+
+    def _blocked(self) -> RuntimeError:
+        return WritesDeniedByPolicy() if winio.removable_writes_denied() else FullTestBlocked()
+
+    def _open_to_read(self, path: str):
+        """Open a test file. A virus scanner or backup program may have it open for a moment, so wait for that."""
+        busy = failed = 0
+        while True:
+            try:
+                h = Handle(path, write=False, share=winio.FILE_SHARE_READ)
+                self.res.rereads += failed > 0
+                return h
+            except WinIOError as e:
+                self.io_error(e)
+                if e.errno in NOT_THE_DRIVE:
+                    busy += 1
+                    if busy == BUSY_TRIES:
+                        raise (self._blocked() if e.errno == ERROR_ACCESS_DENIED else TestFilesInUse()) from e
+                else:
+                    failed += 1
+                    if failed == 3:
+                        raise
+                wait = BUSY_WAIT if e.errno in NOT_THE_DRIVE else RETRY_WAIT
+            if self.cancel.wait(wait):
+                raise Cancelled()
+
+    def _create(self, path: str):
+        """Create a test file. Like a write error, an error must show three times."""
+        for attempt in range(3):
+            try:
+                h = Handle(path, write=True, create=True)
+                self.res.rereads += attempt > 0
+                return h
+            except WinIOError as e:
+                self._write_error(e, attempt == 2)
+                if attempt == 2 or e.errno in DISK_FULL_ERRORS or e.errno in NOT_THE_DRIVE:
+                    raise
+            if self.cancel.wait(RETRY_WAIT):
+                raise Cancelled()
+
+    def _read_at(self, h, buf, pos: int):
+        """Read one piece of a test file, waiting if another program has locked it."""
+        for attempt in range(BUSY_TRIES):
+            try:
+                h.seek(pos)
+                return h.read(buf, FULL_CHUNK)
+            except WinIOError as e:
+                self.io_error(e)                 # raises if the card has gone away
+                if e.errno not in NOT_THE_DRIVE:
+                    raise
+                if attempt == BUSY_TRIES - 1:
+                    raise (self._blocked() if e.errno == ERROR_ACCESS_DENIED else TestFilesInUse()) from e
+            if self.cancel.wait(BUSY_WAIT):
+                raise Cancelled()
 
     def _reset_allocation(self):
         """Windows remembers where it last wrote to a drive and carries on from there, even after those files
@@ -505,14 +718,15 @@ class FullTest(_Base):
                 if not spots:
                     continue
                 try:
-                    h = Handle(path, write=False)
+                    h = Handle(path, write=False, share=winio.FILE_SHARE_READ)
                 except WinIOError as e:
                     self.io_error(e)
                     try:
-                        h = Handle(path, write=False)
+                        h = Handle(path, write=False, share=winio.FILE_SHARE_READ)
                     except WinIOError as e2:
                         self.io_error(e2)
-                        unreadable.update(spots)
+                        if e2.errno not in NOT_THE_DRIVE:     # in use: says nothing about the drive
+                            unreadable.update(spots)
                         continue
                 try:
                     for p in spots:
@@ -527,7 +741,7 @@ class FullTest(_Base):
                                 h.read(buf, CHECK_SIZE)
                             except WinIOError as e:
                                 self.io_error(e)
-                                outcome = unreadable
+                                outcome = unreadable if e.errno not in NOT_THE_DRIVE else None
                                 continue
                             got = bytes(buf.view)
                             bad = 0 if got == want else sum(
@@ -536,7 +750,8 @@ class FullTest(_Base):
                                 outcome = good
                                 break
                             outcome = lost
-                        outcome.add(p)
+                        if outcome is not None:               # None: another program has it, so not known
+                            outcome.add(p)
                 finally:
                     h.close()
         finally:
@@ -544,6 +759,8 @@ class FullTest(_Base):
             if exp:
                 exp.free()
         n, gone = len(good) + len(lost) + len(unreadable), len(lost) + len(unreadable)
+        if not n:
+            return False
         res.checks += 1
         res.check_written, res.check_spots, res.check_lost = off, n, gone
         stop = gone >= STOP_SHARE * n and gone / n * off >= STOP_BYTES
@@ -554,8 +771,31 @@ class FullTest(_Base):
             oldest = sorted(good | lost | unreadable)[:len(lost)]
             res.displaced = bool(good) and len(lost & self._seen_good) >= 4 and not unreadable and \
                 sum(p in lost for p in oldest) >= 0.9 * len(lost)
+            self._lost_spots = lost               # _verify() must find them lost too
         self._seen_good |= good
         return stop
+
+    def _write_chunk(self, h, buf, pos: int):
+        """Write one piece of test data. An error must show three times, so that a glitch doesn't end the test."""
+        for attempt in range(3):
+            try:
+                if attempt:
+                    if self.cancel.wait(RETRY_WAIT):
+                        raise Cancelled()
+                    h.seek(pos)
+                h.write(buf, FULL_CHUNK)
+                self.res.rereads += attempt > 0
+                return
+            except WinIOError as e:
+                self._write_error(e, attempt == 2)
+                if attempt == 2 or e.errno in DISK_FULL_ERRORS or e.errno in NOT_THE_DRIVE:
+                    raise
+
+    def _locked_itself(self, pos: int):
+        """A drive that took data and then says it is write-protected: failing drives do that to themselves."""
+        self.res.write_errors += 1
+        self.res.notes.append(f"The drive made itself write-protected after {winio.fmt_gb(pos)}. Drives do that when they "
+                              "fail. (On a full-size SD card, also check the small lock switch.)")
 
     def _write(self, total: int):
         res = self.res
@@ -574,14 +814,25 @@ class FullTest(_Base):
                 size = min(FILE_SIZE, total - off)
                 path = os.path.join(self.dir, f"{idx:04d}.dat")
                 try:
-                    h = Handle(path, write=True, create=True)
+                    h = self._create(path)
+                except WriteProtected:
+                    if not off:
+                        raise
+                    self._locked_itself(off)
+                    break
                 except WinIOError as e:
-                    self.io_error(e)
+                    if e.errno in NOT_THE_DRIVE:
+                        self._stopped = self._blocked()
+                        break
+                    if e.errno in DISK_FULL_ERRORS:
+                        self._stopped = SpaceTaken(off, total)
+                        break
                     res.write_errors += 1
                     res.notes.append(f"A test file could not be created at {winio.fmt_gb(off)}: {winio.describe(e)}")
                     break
                 pos = 0
                 try:
+                    winio.no_compression(h, path)
                     while pos < size:
                         if self.cancel.is_set():
                             stop = True
@@ -589,12 +840,19 @@ class FullTest(_Base):
                             break
                         pat.fill(buf, off + pos, FULL_CHUNK)
                         try:
-                            h.write(buf, FULL_CHUNK)
+                            self._write_chunk(h, buf, pos)
+                        except WriteProtected:
+                            if not off + pos:
+                                raise
+                            self._locked_itself(off + pos)
+                            stop = True
+                            break
                         except WinIOError as e:
-                            if e.errno in (winio.ERROR_DISK_FULL, winio.ERROR_HANDLE_DISK_FULL):
-                                res.notes.append(f"The drive ran out of space after {winio.fmt_gb(off + pos)}.")
+                            if e.errno in DISK_FULL_ERRORS:
+                                self._stopped = SpaceTaken(off + pos, total)
+                            elif e.errno in NOT_THE_DRIVE:
+                                self._stopped = self._blocked()
                             else:
-                                self.io_error(e)
                                 res.write_errors += 1
                                 res.notes.append(f"Write error at {winio.fmt_gb(off + pos)}: {winio.describe(e)}")
                             stop = True
@@ -614,7 +872,7 @@ class FullTest(_Base):
                 off += pos
                 idx += 1
                 if may_stop is None and files:
-                    may_stop = self._at_start(files[0][0])
+                    may_stop = res.at_start = self._at_start(files[0][0])
                     if not may_stop and total > CHECK_FIRST:
                         res.notes.append("Windows did not start writing at the beginning of the free space, so the "
                                          "test could not stop early. If it took long, unplug the drive, plug it in "
@@ -650,6 +908,8 @@ class FullTest(_Base):
         cell_badb = [0.0] * MAP_CELLS        # bad bytes per map cell
         finalized = 0                        # cells below this index have their final colour
         all_sectors = FULL_CHUNK // SECT
+        silent: set[int] = set()             # pieces that read back without an error, but wrong
+        proved = 0                           # pieces that were wrong twice
 
         def account(abs_pos: int, bad_sectors: int, final: bool = False):
             nonlocal finalized
@@ -679,7 +939,7 @@ class FullTest(_Base):
         try:
             for path, foff, fsize in files:
                 try:
-                    h = Handle(path, write=False)
+                    h = self._open_to_read(path)
                 except WinIOError as e:
                     # A file that can't even be opened usually means the card damaged its own
                     # file system (common with wrap-around fakes). Count the whole file as bad.
@@ -699,16 +959,27 @@ class FullTest(_Base):
                         self.check_cancel()
                         abs_pos = foff + pos
                         tc = time.time()
-                        try:
-                            h.read(buf, FULL_CHUNK)
-                            got = bytes(buf.view)
-                            pat.fill(exp, abs_pos, FULL_CHUNK)
-                            bad = pat.compare(got, bytes(exp.view), abs_pos, res)
-                        except WinIOError as e:
-                            self.io_error(e)            # raises if the card has gone away
+                        pat.fill(exp, abs_pos, FULL_CHUNK)
+                        want, got = bytes(exp.view), None
+                        tries = 2 if proved < REREAD_MAX else 1     # one glitch must not condemn a drive
+                        for attempt in range(tries):
+                            try:
+                                self._read_at(h, buf, pos)
+                                got = bytes(buf.view)
+                            except WinIOError:
+                                got = None
+                            if got == want:
+                                res.rereads += attempt
+                                break
+                        else:
+                            proved += 1
+                        if got is None:
                             unreadable(abs_pos)
                             bad = all_sectors
-                            h.seek(pos + FULL_CHUNK)
+                        else:
+                            bad = pat.compare(got, want, abs_pos, res)
+                            if bad >= CHECK_SIZE // SECT / 2:
+                                silent.add(abs_pos)
                         dt = time.time() - tc
                         if bad == 0:
                             good_time += dt
@@ -729,6 +1000,9 @@ class FullTest(_Base):
             res.read_speed_good = good_bytes / good_time if good_time else 0
             res.alias_distances = [[d, c] for d, c in pat.aliases.most_common(10)]
             res.alias_period = alias_period(pat.aliases)
+            # "Old data disappeared" must not rest on the samples alone.
+            if len(silent & self._lost_spots) < 0.9 * len(self._lost_spots):
+                res.displaced = False
             fb = res.first_bad_offset
             for path, foff, fsize in files:
                 if fb is not None and foff <= fb < foff + fsize:
@@ -738,13 +1012,13 @@ class FullTest(_Base):
 # ------------------------------------------------------------------ quick test
 # Runs as the signed-in user: Windows lets the user lock a removable volume and read/write it
 # directly through its drive letter (\\.\X:). No administrator rights are involved, so nothing
-# here crosses a privilege boundary. Security software (e.g. Acronis Active Protection) may
+# here crosses a privilege boundary. Security software (such as ransomware protection) may
 # still refuse the raw writes; a write check before the test catches that with nothing changed.
 QUICK_SAMPLES = 256
+MIN_REAL_SIZE = 64 * 2**20             # wrap-around: smallest real capacity looked for
 QUICK_SAMPLE_SIZE = 1024 * 1024
 BACKUP_PREFIX = "quick-backup-"
 BACKUP_VERSION = 2
-ERROR_ACCESS_DENIED = 5
 SECURITY_ADVICE = ("This is usually security software (antivirus or ransomware protection) that stops programs "
                    "writing to disks directly. Use the full test instead: it doesn't need this. If you still want "
                    "the quick test, allow the app in your security software only if you downloaded it from the "
@@ -776,7 +1050,6 @@ class WritesBlockedMidway(QuickTestBlocked):
 
 # Room the quick test needs on the PC: the saved card data, its details and the report.
 QUICK_PC_SPACE = QUICK_SAMPLES * QUICK_SAMPLE_SIZE + 64 * 2**20
-DISK_FULL_ERRORS = (39, 112)                   # ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
 
 
 class PCDiskFull(RuntimeError):
@@ -826,13 +1099,14 @@ def _valid_meta(meta: dict) -> bool:
     What is written is decided again from the card itself before restoring."""
     try:
         size, length, pos = meta["sample_size"], meta["length"], meta["positions"]
-        skip = meta.get("skip", [])
+        skip, left = meta.get("skip", []), meta.get("left", {})
         return (meta.get("version") == BACKUP_VERSION and size == QUICK_SAMPLE_SIZE
                 and isinstance(length, int) and length > 0
                 and isinstance(meta["letter"], str) and len(meta["letter"]) == 1 and meta["letter"].isalpha()
                 and isinstance(meta["bin_sha256"], str) and len(meta["bin_sha256"]) == 64
                 and isinstance(pos, list) and len(pos) >= 2 and pos == quick_positions(length, QUICK_SAMPLES, size)
-                and isinstance(skip, list) and all(isinstance(i, int) and 0 <= i < len(pos) for i in skip))
+                and isinstance(skip, list) and all(isinstance(i, int) and 0 <= i < len(pos) for i in skip)
+                and isinstance(left, dict) and all(isinstance(v, str) and len(v) == 64 for v in left.values()))
     except Exception:  # noqa: BLE001 - any malformed content just makes it invalid
         return False
 
@@ -857,8 +1131,11 @@ def pending_backups() -> list[dict]:
                 meta = json.load(f)
             if not isinstance(meta, dict):
                 raise ValueError("not an object")
-        except Exception:  # noqa: BLE001 - unreadable or malformed: offered for deletion only
+        except OSError:                               # such as in use by a virus scanner: it may be fine
+            meta = {"_busy": True}
+        except Exception:  # noqa: BLE001 - malformed: offered for deletion only
             meta = {}
+        meta["_busy"] = meta.get("_busy") is True and len(meta) == 1
         meta["_json"] = jpath
         meta["_bin"] = os.path.join(folder, stem + ".bin")
         meta["_run_id"] = int(stem[len(BACKUP_PREFIX):], 16)
@@ -940,24 +1217,46 @@ class _LockedVolume:
         self.h.close()
 
 
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _telling(original: bytes) -> bool:
+    """Is this content that another drive wouldn't have by chance? Not blank space or an empty file table."""
+    return len(set(original)) > 8
+
+
 def _put_back(vol, buf, chk, pos: int, original: bytes) -> str:
     """Write a spot's original data back and read it again. Returns "ok" (holds its original data),
     "unconfirmed" (the write was accepted but it reads back differently, as on a fake or faulty
-    area that can't store data) or "refused" (the write failed and the spot doesn't hold its
-    original data, e.g. a test write that only partly landed)."""
+    area that can't store data) or, if the write failed and the spot doesn't hold its original data (e.g. a test
+    write that only partly landed), "blocked" (access denied, such as by security software), "locked"
+    (write-protected) or "refused" (any other error)."""
     n = len(original)
     buf.view[:n] = original
     try:
         vol.write(buf, pos, n)
-        accepted = True
-    except WinIOError:
-        accepted = False
+        failed = ""
+    except WinIOError as e:
+        failed = {ERROR_ACCESS_DENIED: "blocked", winio.ERROR_WRITE_PROTECT: "locked"}.get(e.errno, "refused")
     try:
         vol.read(chk, pos, n)
         same = bytes(chk.view[:n]) == original
     except WinIOError:
         same = False
-    return "ok" if same else ("unconfirmed" if accepted else "refused")
+    return "ok" if same else (failed or "unconfirmed")
+
+
+def _settled(vol, chk, pos: int, want: bytes) -> bool:
+    """Does a spot hold this, read some time after it was written, so not from the drive's or reader's memory?"""
+    for _ in range(2):
+        try:
+            vol.read(chk, pos, len(want))
+            if bytes(chk.view[:len(want)]) == want:
+                return True
+        except WinIOError:
+            pass
+    return False
 
 
 class _SpotJudge:
@@ -974,37 +1273,36 @@ class _SpotJudge:
     def __init__(self, pat: Pattern, positions: list[int], size: int):
         self.pat, self.pos, self.size = pat, sorted(positions), size
 
-    def _is_ours(self, now: bytes, orig: bytes, spot: int, s: int) -> bool:
-        blk = now[s:s + SECT]
+    def _block(self, now: bytes, orig: bytes, spot: int, s: int) -> tuple[bytes, bool, bool]:
+        """One block: (what belongs there, some of it is the test's, some of it is something else and is kept)."""
+        blk, was = now[s:s + SECT], orig[s:s + SECT]
+        if blk == was:
+            return was, False, False
         own = self.pat.block(spot, s)
         if blk == own:
-            return True
+            return was, True, False
         st = self.pat.stamp_of(now, s)
         if st is not None:
             k = bisect.bisect_right(self.pos, st) - 1
             if k >= 0 and st < self.pos[k] + self.size and (st - self.pos[k]) % SECT == 0 \
                     and blk == self.pat.block(self.pos[k], st - self.pos[k]):
-                return True                                      # aliased from another spot
-        # partly landed: every 512-byte piece is either the original or the test's, some the test's
-        hit = False
+                return was, True, False                          # aliased from another spot
+        # partly landed, or partly written over since: decided for each 512-byte piece
+        out, ours, kept = bytearray(was), False, False
         for q in range(0, SECT, self.PART):
             piece = blk[q:q + self.PART]
             if piece == own[q:q + self.PART]:
-                hit = hit or piece != orig[s + q:s + q + self.PART]
-            elif piece != orig[s + q:s + q + self.PART]:
-                return False
-        return hit
+                ours = True
+            elif piece != was[q:q + self.PART]:
+                out[q:q + self.PART], kept = piece, True
+        return bytes(out), ours, kept
 
     def state(self, now: bytes, orig: bytes, spot: int) -> str:
         """"original", "ours" (at least one block is the test's) or "foreign"."""
         ours = foreign = False
         for s in range(0, len(now), SECT):
-            if now[s:s + SECT] == orig[s:s + SECT]:
-                continue
-            if self._is_ours(now, orig, spot, s):
-                ours = True
-            else:
-                foreign = True
+            _, o, k = self._block(now, orig, spot, s)
+            ours, foreign = ours or o, foreign or k
         return "ours" if ours else ("foreign" if foreign else "original")
 
     def merge(self, now: bytes, orig: bytes, spot: int) -> tuple[bytes, int]:
@@ -1012,10 +1310,61 @@ class _SpotJudge:
         there now for every other block. Returns (data, number of blocks kept as they are)."""
         out, kept = bytearray(orig), 0
         for s in range(0, len(now), SECT):
-            if now[s:s + SECT] != orig[s:s + SECT] and not self._is_ours(now, orig, spot, s):
-                out[s:s + SECT] = now[s:s + SECT]
+            out[s:s + SECT], _, k = self._block(now, orig, spot, s)
+            if k:
                 kept += 1
         return bytes(out), kept
+
+
+def _holds_test_data(vol, chk, judge: _SpotJudge, p: int, original: bytes) -> bool:
+    """Does a spot still hold test data? If it can't be read, assume so: its data must not be given up."""
+    try:
+        vol.read(chk, p, len(original))
+    except WinIOError:
+        return True
+    return judge.state(bytes(chk.view[:len(original)]), original, p) == "ours"
+
+
+def _read_around(vol, p: int, original: bytes) -> bytes:
+    """A spot's content, read 4 KB at a time because it can't be read as a whole. Blocks that can't be read are
+    given their original content, so that only those and the test's own blocks are changed."""
+    out, small = bytearray(original), AlignedBuffer(SECT)
+    try:
+        for s in range(0, len(original), SECT):
+            try:
+                vol.read(small, p + s, SECT)
+                out[s:s + SECT] = small.view
+            except WinIOError:
+                pass
+    finally:
+        small.free()
+    return bytes(out)
+
+
+def _held(vol, chk, p: int, n: int) -> str | None:
+    """What a spot holds now (as a SHA-256), if it reads the same twice."""
+    got = []
+    for _ in range(2):
+        try:
+            vol.read(chk, p, n)
+        except WinIOError:
+            return None
+        got.append(_sha(chk.view[:n]))
+    return got[0] if got[0] == got[1] else None
+
+
+def _note_left(json_path: str, left: dict) -> None:
+    """Add to the saved data's details what each spot that didn't take its data back was left holding. If it still
+    holds exactly that later, nothing was stored there since, and it is safe to try again."""
+    try:
+        with open(json_path, encoding="utf-8") as f:
+            meta = json.load(f)
+        _write_json_atomic(json_path, dict(meta, left=left))
+    except (OSError, ValueError):
+        pass                                   # then those spots are left as they are
+
+
+SLOW_SPOTS = 8                         # later restore: spots read block by block in one go
 
 
 def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = None) -> tuple[bool, str]:
@@ -1036,6 +1385,8 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
     size, pos = meta["sample_size"], meta["positions"]
     skip = set(meta.get("skip", []))
     noisy = set(meta.get("noisy", []))
+    was_left = meta.get("left", {})              # spots the drive corrupted, and what they held afterwards
+    now_left = dict(was_left)
     judge = _SpotJudge(Pattern(meta["_run_id"], size), pos, size)
     src = vol = buf = chk = None
     nothing_needed = False
@@ -1073,7 +1424,7 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
                 unknown.append(i)
                 continue
             state = judge.state(bytes(chk.view), bytes(buf.view), p)
-            if state == "ours":
+            if state == "ours" or state == "foreign" and was_left.get(str(i)) == _sha(chk.view):
                 todo.append(i)
             elif state == "foreign" and i not in noisy:     # noisy: reads differently every time (fake)
                 foreign += 1
@@ -1081,37 +1432,76 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
             # Nothing of this test is left anywhere readable, and something else is: a different card,
             # or this one was reformatted or used since. Unreadable spots don't change that.
             return False, (f"The drive in {letter}: doesn't hold this test's data any more, so nothing was "
-                           "changed. It may be a different drive, or the drive was reformatted or used since. "
-                           "If so, choose No next time to delete the saved data.")
+                           "changed. It may be a different drive, or the drive was reformatted or used since, or is "
+                           "faulty. The saved data is kept. Once you don't need it, choose No next time to delete it.")
         if not todo and not unknown:
             nothing_needed = True
-        # Spots that can't be read are given their whole saved content back: what they hold can't be
-        # checked, and they can't hold anything readable that would be lost.
+        # Blocks that can't be read are given their saved content back: what they hold can't be checked, and
+        # they can't hold anything readable that would be lost. Reading them one by one can be very slow, so
+        # only so many spots are done at a time; the saved data of the rest is kept for another try.
         todo = sorted(todo + unknown)
 
         # 2. put those spots back, highest first: on a wrap-around fake they land on lower ones,
         #    which are then fixed last
-        refused = unconfirmed = 0
+        refused = unconfirmed = left = slow = 0
         for k, i in enumerate(reversed(todo)):
             src.seek(i * size)
             src.read(buf, size)
-            data = bytes(buf.view)
-            if i not in unknown:
+            orig = bytes(buf.view)
+            now = None
+            for _ in range(2):                    # looked at again: other data here must never be overwritten
                 try:
                     vol.read(chk, pos[i], size)
-                    data, kept = judge.merge(bytes(chk.view), data, pos[i])
-                    foreign += 1 if kept and i not in noisy else 0
+                    now = bytes(chk.view)
+                    break
                 except WinIOError:
-                    pass
-            st = _put_back(vol, buf, chk, pos[i], data)
-            if st == "refused":
+                    if not vol.alive():
+                        return False, "The drive was disconnected while restoring. Insert it and try again."
+            holes = now is None
+            if holes:
+                slow += 1
+                if slow > SLOW_SPOTS:
+                    left += 1
+                    continue
+                now = _read_around(vol, pos[i], orig)
+            if was_left.get(str(i)) == _sha(now):
+                data, kept = orig, 0              # nothing was written here since the drive corrupted it
+            else:
+                data, kept = judge.merge(now, orig, pos[i])
+            foreign += 1 if kept and i not in noisy else 0
+            if data == now and not holes:
+                st = "ok"                         # nothing of the test is here (any more)
+            else:
+                st = _put_back(vol, buf, chk, pos[i], data)
+                for _ in range(2):
+                    if st != "unconfirmed" or not _holds_test_data(vol, chk, judge, pos[i], orig):
+                        break
+                    st = _put_back(vol, buf, chk, pos[i], data)
+            if st != "ok" and not kept and not holes:
+                h = _held(vol, chk, pos[i], size)
+                if h:
+                    now_left[str(i)] = h
+            if st in ("refused", "blocked", "locked"):
                 if not vol.alive():
                     return False, "The drive was disconnected while restoring. Insert it and try again."
                 refused += 1
             elif st == "unconfirmed":
-                unconfirmed += 1
+                # Accepted, but not there. The saved data is still needed if the test's data is.
+                if _holds_test_data(vol, chk, judge, pos[i], orig):
+                    left += 1
+                elif i not in noisy:
+                    unconfirmed += 1
             if progress:
                 progress(k + 1, len(todo))
+        # 3. look once more before the saved data is given up
+        if not (refused or left or foreign or unconfirmed):
+            for i in todo:
+                src.seek(i * size)
+                src.read(buf, size)
+                if i not in noisy and not _settled(vol, chk, pos[i], bytes(buf.view)):
+                    if not vol.alive():
+                        return False, "The drive was disconnected while restoring. Insert it and try again."
+                    left += 1
     except WinIOError as e:
         return False, f"The saved data could not be read ({winio.describe(e)})."
     finally:
@@ -1125,18 +1515,22 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
     if nothing_needed:
         discard_backup(meta)                  # after the saved file was closed, so it can be deleted
         return True, "The drive already holds its original data, so nothing needed putting back."
-    if refused:
-        return False, (f"{refused} spot(s) could not be put back. The saved data is kept, so you can try again. "
+    if now_left != was_left:
+        _note_left(meta["_json"], now_left)
+    if refused or left:
+        return False, (f"{refused + left} spot(s) could not be put back. The saved data is kept, so you can try again. "
                        + RESTORE_ADVICE)
+    if foreign or unconfirmed:
+        msg = "The original data was put back, except in some places."
+        if foreign:
+            msg += (f" Parts of {foreign} spot(s) hold something else now and were left as they are. Either the drive was "
+                    "used after the test, or it is faulty.")
+        if unconfirmed:
+            msg += f" {unconfirmed} spot(s) don't read back correctly, which usually means the drive is faulty or fake."
+        return False, msg + (" Check that your files open. The saved data is kept in case it is still needed. Once your "
+                             "files are safe, choose No next time to delete it.")
     discard_backup(meta)
-    msg = "The drive's original data was put back."
-    if foreign:
-        msg += (f" Parts of {foreign} spot(s) held other data and were left as they are (normal on a fake "
-                "drive; otherwise the drive was used after the test).")
-    if unconfirmed:
-        msg += (f" {unconfirmed} spot(s) don't read back correctly, which usually means the drive is faulty "
-                "or fake.")
-    return True, msg
+    return True, "The drive's original data was put back."
 
 
 def backup_card_letter(meta: dict) -> str:
@@ -1218,8 +1612,10 @@ class QuickTest(_Base):
         bin_path = json_path = None
         buf = exp = backup = None
         pos: list[int] = []
-        unreadable: set[int] = set()
-        changed = False           # True once any test write may have reached the card
+        unreadable: set[int] = set()       # never written to, never restored
+        unsteady: set[int] = set()         # those of them that read without an error, but differently each time
+        touched = self._touched = set()    # spots that a write may have reached
+        self._left = {}
         try:
             bin_path, json_path = _backup_paths(self.run_id)
             buf = AlignedBuffer(self.size)
@@ -1235,52 +1631,61 @@ class QuickTest(_Base):
             res.drive["partition_length"] = length
             res.drive["sample_positions"] = pos
 
-            # 0. can we write at all? Write one sector back with its own content: harmless either way.
-            self.phase("Checking the drive can be written to", 0)
+            # 0. can we read at all?
             small = AlignedBuffer(SECT)
             try:
-                try:
-                    vol.read(small, pos[0], SECT)
-                except WinIOError as e:
-                    self.io_error(e)          # unplugged raises its own error
-                    raise RuntimeError(f"The drive could not be read, so it was not tested. ({winio.describe(e)})") from e
-                try:
-                    vol.write(small, pos[0], SECT)
-                except WinIOError as e:
-                    self.io_error(e)          # unplugged / write-protected raise their own errors
-                    if e.errno == ERROR_ACCESS_DENIED:
-                        if winio.removable_writes_denied():
-                            raise WritesDeniedByPolicy() from e
-                        raise QuickTestBlocked(winio.describe(e)) from e
-                    raise RuntimeError("The drive refused a test write, so it was not tested. Nothing on it was "
-                                       f"changed. The drive may be faulty or locked. ({winio.describe(e)})") from e
+                vol.read(small, pos[0], SECT)
+            except WinIOError as e:
+                self.io_error(e)              # unplugged raises its own error
+                raise RuntimeError(f"The drive could not be read, so it was not tested. ({winio.describe(e)})") from e
             finally:
                 small.free()
 
             # 1. save the original contents of every spot (kept on this PC until restored)
-            self.phase("Saving the drive's original data", self.n * self.size)
+            self.phase("Saving the drive's original data", 2 * self.n * self.size)
             t0 = time.time()
-            noisy: list[int] = []
-            again = AlignedBuffer(SECT)
+            noisy = self._noisy = []
+            again = AlignedBuffer(self.size)
             saved = hashlib.sha256()                 # of the data as it came off the card
             try:
                 try:
-                    with open(bin_path, "wb") as f:
+                    with open(bin_path, "w+b") as f:
                         for i, p in enumerate(pos):
                             self.check_cancel()
                             try:
-                                vol.read(buf, p, self.size)
-                                # A fake's missing memory often returns different noise on every read.
-                                vol.read(again, p, SECT)
-                                if bytes(again.view) != bytes(buf.view[:SECT]):
-                                    noisy.append(i)
+                                self._read(buf, p, len(unreadable))
                             except WinIOError as e:
-                                self.io_error(e)
-                                unreadable.add(i)        # never written to, never restored
+                                if e.errno == ERROR_ACCESS_DENIED:
+                                    raise QuickTestBlocked(winio.describe(e)) from e
+                                unreadable.add(i)
                                 buf.view[:] = bytes(self.size)
-                            saved.update(buf.view)
                             f.write(buf.view)
-                            self.progress((i + 1) * self.size, self.n * self.size, t0)
+                            self.progress((i + 1) * self.size, 2 * self.n * self.size, t0)
+                        # Read everything again: a drive that misreads without an error must not get wrong data
+                        # back as its "original". Done after all spots, so it doesn't come from the reader's memory.
+                        for i, p in enumerate(pos):
+                            self.check_cancel()
+                            f.seek(i * self.size)
+                            data = f.read(self.size)
+                            if i not in unreadable:
+                                try:
+                                    sure, unsure, noise = self._confirm(p, data, again, pos[(i + self.n // 2) % self.n])
+                                except WinIOError as e:
+                                    if e.errno == ERROR_ACCESS_DENIED:
+                                        raise QuickTestBlocked(winio.describe(e)) from e
+                                    sure, unsure, noise = bytes(self.size), 0, 0
+                                    unreadable.add(i)
+                                if noise >= 0.98 * (self.size // SECT):
+                                    noisy.append(i)      # a fake's missing memory: different noise on every read
+                                elif unsure:
+                                    unreadable.add(i)    # its real content isn't known, so it must not be changed
+                                    unsteady.add(i)
+                                if sure != data:
+                                    f.seek(i * self.size)
+                                    f.write(sure)
+                                    data = sure
+                            saved.update(data)
+                            self.progress((self.n + i + 1) * self.size, 2 * self.n * self.size, t0)
                         f.flush()
                         os.fsync(f.fileno())
                 except OSError as e:
@@ -1307,12 +1712,41 @@ class QuickTest(_Base):
                     "created": datetime.now().isoformat(timespec="seconds")}
             _write_json_atomic(json_path, meta)
 
+            # Can we write at all? Write one block back with its own content, now that it is known and saved.
+            self.phase("Checking the drive can be written to", 0)
+            first = next((i for i in range(self.n) if i not in unreadable and i not in noisy),
+                         next((i for i in range(self.n) if i not in unreadable), None))
+            if first is not None:
+                backup.seek(first * self.size)
+                backup.read(buf, self.size)
+                want = bytes(buf.view[:SECT])
+                try:
+                    vol.write(buf, pos[first], SECT)
+                    touched.add(first)        # a drive can corrupt this write too, so it is checked at the end
+                except WinIOError as e:
+                    try:
+                        vol.read(exp, pos[first], SECT)
+                        changed = bytes(exp.view[:SECT]) != want and first not in noisy    # then it is put back
+                    except WinIOError:
+                        changed = e.errno != ERROR_ACCESS_DENIED
+                    if changed:
+                        touched.add(first)
+                    self.io_error(e)          # unplugged / write-protected raise their own errors
+                    if e.errno == ERROR_ACCESS_DENIED:
+                        if winio.removable_writes_denied():
+                            raise WritesDeniedByPolicy() from e
+                        raise QuickTestBlocked(winio.describe(e)) from e
+                    raise RuntimeError("The drive refused a test write, so it was not tested. The drive may be faulty or "
+                                       f"locked. ({winio.describe(e)})") from e
+
             # 2. write the test pattern everywhere first, so wrap-around shows up
             pat = Pattern(self.run_id, self.size)
             self.phase("Writing test data", self.n * self.size)
             t0 = time.time()
             written = 0
             write_failed: set[int] = set()
+            errors = unreadable - unsteady        # spots where the drive reported a problem itself
+            unwritten: set[int] = set()           # the drive locked itself before these
             for i, p in enumerate(pos):
                 if self.cancel.is_set():
                     res.cancelled = True
@@ -1320,15 +1754,21 @@ class QuickTest(_Base):
                 if i in unreadable:
                     continue
                 pat.fill(buf, p, self.size)
-                changed = True
+                touched.add(i)
                 try:
-                    vol.write(buf, p, self.size)
+                    self._write(buf, p)
+                except WriteProtected:
+                    if not written:
+                        raise
+                    self._locked_itself(written)
+                    unwritten = set(range(i, self.n)) - unreadable
+                    break
                 except WinIOError as e:
-                    self.io_error(e)
                     if e.errno == ERROR_ACCESS_DENIED:
                         # Blocked (security software), not a fault of the card: no verdict.
                         raise WritesBlockedMidway() from e
                     res.write_errors += 1
+                    errors.add(i)
                     write_failed.add(i)          # may still be partly written: restored like the rest
                     if res.write_errors == 1:
                         res.notes.append(f"First write error: {e}")
@@ -1348,32 +1788,46 @@ class QuickTest(_Base):
                 t0 = time.time()
                 good_t, good_n = 0.0, 0
                 all_sectors = self.size // SECT
+                proved = 0
                 for i, p in enumerate(pos):
                     if self.cancel.is_set():
                         res.cancelled = True
                         break
                     tc = time.time()
+                    if i in unwritten:
+                        continue
                     if i in unreadable:
-                        res.read_errors += 1
+                        res.read_errors += i not in unsteady
                         res.garbage_sectors += all_sectors
                         bad = all_sectors
                     else:
-                        try:
-                            vol.read(buf, p, self.size)
-                            pat.fill(exp, p, self.size)
-                            got = bytes(buf.view)
-                            bad = pat.compare(got, bytes(exp.view), p, res)
-                            if bad and i not in write_failed:   # a refused write isn't an ignored one
-                                backup.seek(i * self.size)
-                                backup.read(exp, self.size)
-                                original = bytes(exp.view)
-                                pat.fill(exp, p, self.size)
-                                self._count_unchanged(got, original, bytes(exp.view))
-                        except WinIOError as e:
-                            self.io_error(e)
+                        pat.fill(exp, p, self.size)
+                        want, got = bytes(exp.view), None
+                        for attempt in range(2 if proved < REREAD_MAX else 1):
+                            try:
+                                vol.read(buf, p, self.size)
+                                got = bytes(buf.view)
+                            except WinIOError as e:
+                                self.io_error(e)
+                                if e.errno == ERROR_ACCESS_DENIED:
+                                    raise WritesBlockedMidway() from e
+                                got = None
+                            if got == want:
+                                res.rereads += attempt
+                                break
+                        else:
+                            proved += 1
+                        if got is None:
+                            errors.add(i)
                             res.read_errors += 1
                             res.garbage_sectors += all_sectors
                             bad = all_sectors
+                        else:
+                            bad = pat.compare(got, want, p, res)
+                            if bad and i not in write_failed:   # a refused write isn't an ignored one
+                                backup.seek(i * self.size)
+                                backup.read(exp, self.size)
+                                self._count_unchanged(got, bytes(exp.view), want)
                     if i in write_failed and bad == 0:
                         bad = all_sectors
                     res.checked_samples += 1
@@ -1387,6 +1841,7 @@ class QuickTest(_Base):
                         self._mark(i, "bad" if bad >= all_sectors * 0.98 else "partial")
                     self.progress((i + 1) * self.size, self.n * self.size, t0)
                 res.read_seconds = time.time() - t0
+                res.error_samples = len(errors)
                 # Every spot still holds exactly what it held before the test: writes are being ignored.
                 bad_sectors = res.bad_bytes // SECT
                 if res.checked_samples and not good_n and bad_sectors and \
@@ -1397,10 +1852,14 @@ class QuickTest(_Base):
 
             # 4. look for wrap-around: data written high up that lands lower down
             if not res.cancelled:
-                self._probe_wraparound(pos, unreadable, pat)
+                self._probe_wraparound(pos, unreadable | unwritten, pat)
+            if res.rereads:
+                if res.rereads >= SHAKY and not res.bad_bytes and not res.write_errors and not res.cancelled:
+                    raise Shaky(res.rereads)
+                res.notes.append(REREAD_NOTE.format(res.rereads))
         finally:
-            restored = not changed
-            if changed:
+            restored = not touched
+            if touched:
                 # 5. put the original data back (also after errors, cancel or a disconnect)
                 try:
                     restored = self._restore(vol, pos, backup, buf, exp, unreadable)
@@ -1417,10 +1876,13 @@ class QuickTest(_Base):
                         pass
             else:
                 res.backup_kept = True
+                if self._left:
+                    _note_left(json_path, self._left)
                 res.notes.insert(0, "Some of the drive's original data could not be put back. It is saved on "
                                     "this PC, and the app offers to put it back (also the next time it starts). "
                                     "Don't use the drive until then.")
-            res.unreadable_samples = len(unreadable)
+            res.unreadable_samples = len(unreadable - unsteady)
+            res.unsteady_samples = len(unsteady)
             if res.cells:                          # after restoring, which can find more faulty spots
                 res.bad_samples = sum(c in ("bad", "partial") for c in res.cells)
                 first_bad = next((i for i, c in enumerate(res.cells) if c in ("bad", "partial")), None)
@@ -1432,6 +1894,65 @@ class QuickTest(_Base):
                     b.free()
             vol.close()
             self.vol = None
+
+    def _read(self, buf, p: int, proved: int = 0):
+        """Read a spot. An error must show twice, so that one glitch doesn't condemn a drive."""
+        for attempt in range(2 if proved < REREAD_MAX else 1):
+            try:
+                self.vol.read(buf, p, self.size)
+                self.res.rereads += attempt
+                return
+            except WinIOError as e:
+                self.io_error(e)
+                if attempt or proved + 1 >= REREAD_MAX or e.errno == ERROR_ACCESS_DENIED:
+                    raise
+
+    def _write(self, buf, p: int):
+        """Write a spot. An error must show three times; once a few spots have failed for good, one try is enough."""
+        tries = 3 if self.res.write_errors < 4 else 1
+        for attempt in range(tries):
+            try:
+                self.vol.write(buf, p, self.size)
+                self.res.rereads += attempt > 0
+                return
+            except WinIOError as e:
+                self._write_error(e, attempt == tries - 1)
+                if attempt == tries - 1 or e.errno == ERROR_ACCESS_DENIED:
+                    raise
+            self.cancel.wait(RETRY_WAIT)
+
+    def _locked_itself(self, written: int = 0):
+        """A drive that took data and then says it is write-protected: failing drives do that to themselves."""
+        self.res.write_errors += 1
+        self.res.notes.append("The drive made itself write-protected during the test. Drives do that when they fail. (On a "
+                              "full-size SD card, also check the small lock switch.)")
+
+    def _confirm(self, p: int, first: bytes, buf, elsewhere: int) -> tuple[bytes, int, int]:
+        """Read a spot again, and a third time if that differs. Returns the content that came back at least twice,
+        how many blocks never did, and how many of those were noise: nothing in common from one read to the next."""
+        self._read(buf, p)
+        second = bytes(buf.view)
+        if second == first:
+            return first, 0, 0
+        try:
+            self.vol.read(buf, elsewhere, self.size)     # so the third read isn't the second one from the reader's memory
+        except WinIOError as e:
+            self.io_error(e)
+        self._read(buf, p)
+        third = bytes(buf.view)
+
+        def unrelated(x, y):
+            return (int.from_bytes(x, "big") ^ int.from_bytes(y, "big")).to_bytes(SECT, "big").count(0) < SECT / 2
+        out, unsure, noise = bytearray(first), 0, 0
+        for s in range(0, self.size, SECT):
+            a, b, c = (x[s:s + SECT] for x in (first, second, third))
+            if a != b and a != c:
+                if b == c:
+                    out[s:s + SECT] = b
+                else:
+                    unsure += 1
+                    noise += unrelated(a, b) and unrelated(b, c)
+        return bytes(out), unsure, noise
 
     def _count_unchanged(self, got: bytes, original: bytes, expected: bytes):
         for s in range(0, len(got), SECT):
@@ -1460,7 +1981,7 @@ class QuickTest(_Base):
         self.phase("Checking for wrap-around", len(probes) * SECT)
         t0 = time.time()
         small = AlignedBuffer(SECT)
-        found = Counter()
+        found, owners = Counter(), set()
         try:
             for j, c in enumerate(probes):
                 self.check_cancel()
@@ -1472,6 +1993,7 @@ class QuickTest(_Base):
                 stamp = pat.stamp_of(small.view)
                 if stamp is not None and stamp != c:
                     found[stamp - c] += 1
+                    owners.add(stamp)
                 if j % 64 == 0:
                     self.progress((j + 1) * SECT, len(probes) * SECT, t0)
         finally:
@@ -1482,6 +2004,14 @@ class QuickTest(_Base):
         period = min((d for d in found if d > 0), default=None) or alias_period(pat.aliases)
         if not period:
             return
+        if not self._wraps(period, pos, unreadable, pat):
+            # Something is in the wrong place, but not everywhere, as it would be on a wrap-around fake: a fault.
+            for i, y in enumerate(pos):
+                if res.cells[i] == "good" and any(y <= s < y + self.size for s in owners):
+                    self._mark(i, "bad")
+                    res.bad_bytes += self.size
+            return
+        period = self._smallest_period(period, pos, unreadable, pat)
         res.alias_period = period
         res.aliased_sectors += sum(found.values())
         # Spots at or above the real capacity only "worked" by overwriting real storage.
@@ -1490,14 +2020,57 @@ class QuickTest(_Base):
                 self._mark(i, "bad")
                 res.bad_bytes += self.size
 
+    def _wraps(self, period: int, pos: list[int], unreadable: set[int], pat: Pattern) -> bool:
+        """If the drive really wraps around at this distance, the data of the highest spots (written last) shows up
+        that far below them. One misplaced block proves nothing."""
+        hits = looked = 0
+        buf = AlignedBuffer(SECT)
+        try:
+            for y in [p for i, p in enumerate(pos) if i not in unreadable and p - period >= SECT][-8:]:
+                self.check_cancel()
+                looked += 1
+                try:
+                    self.vol.read(buf, y - period, SECT)
+                except WinIOError as e:
+                    self.io_error(e)
+                    continue
+                hits += pat.stamp_of(buf.view) == y
+        finally:
+            buf.free()
+        return looked > 0 and hits >= looked / 2
+
+    def _smallest_period(self, period: int, pos: list[int], unreadable: set[int], pat: Pattern) -> int:
+        """The distance found can be several times the real capacity. The highest spot was written last, so its data
+        also shows up one real capacity lower: look there for every size that fits the distance, smallest first."""
+        tops = [p for i, p in enumerate(pos) if i not in unreadable][-3:]
+        buf = AlignedBuffer(SECT)
+        try:
+            for k in range(period // MIN_REAL_SIZE, 1, -1):
+                if period % (k * SECT):
+                    continue
+                self.check_cancel()
+                for y in tops:
+                    if y - period // k < SECT:
+                        continue
+                    try:
+                        self.vol.read(buf, y - period // k, SECT)
+                    except WinIOError as e:
+                        self.io_error(e)
+                        continue
+                    if pat.stamp_of(buf.view) == y:
+                        return period // k
+        finally:
+            buf.free()
+        return period
+
     def _restore(self, vol, pos, backup, buf, chk, unreadable) -> bool:
-        """Put every spot's original data back. Returns False if the saved data must be kept: a
-        spot's write was refused, or a working spot still holds test data after retrying (so a
-        later restore can still fix it). A working spot that holds neither its data nor test data
-        afterwards can't store data: it is counted as faulty, and saving its data wouldn't help."""
+        """Put the original data of every spot that was written back. Returns False if the saved data must be kept, because any spot
+        doesn't hold its original data after retrying. The only exception is a fake's missing memory (noisy),
+        which never held any."""
         res = self.res
         res.restore_problems = 0
-        refused = keep = lost = unchecked = 0
+        refused = keep = lost = 0
+        noisy = set(self._noisy)
         judge = _SpotJudge(Pattern(self.run_id, self.size), pos, self.size)
         self.phase("Restoring the drive's original data", len(pos) * self.size)
         t0 = time.time()
@@ -1511,44 +2084,83 @@ class QuickTest(_Base):
         if h.hexdigest() != self._bin_sha:
             res.notes.append("The saved original data changed during the test, so it was not written back.")
             return False
+        # Is this still the drive that was tested? Another one would hold neither the test's data nor the original.
+        foreign = same = 0
+        for i, p in enumerate(pos):
+            if i in unreadable or i in noisy:
+                continue
+            try:
+                vol.read(chk, p, self.size)
+            except WinIOError:
+                if not vol.alive():
+                    raise DeviceDisconnected()
+                continue
+            state = judge.state(bytes(chk.view), data[i], p)
+            if state == "ours":
+                break
+            foreign += state == "foreign"
+            same += state == "original" and _telling(data[i])
+        else:
+            if foreign and same < max(2, foreign):
+                res.notes.append("The drive held neither the test's data nor its original data, so nothing was written to "
+                                 "it. It may have been swapped, or stopped working properly.")
+                return False
         # Highest spots first: on a wrap-around fake they land on lower ones, which are then fixed last.
+        locked = broke = False
         for k, i in enumerate(reversed(range(len(pos)))):
-            if i in unreadable:
+            if i not in self._touched:
                 continue
             st = _put_back(vol, buf, chk, pos[i], data[i])
-            if st == "refused":
+            for _ in range(2 if refused < 4 else 0):
+                if st != "refused" or not vol.alive():
+                    break
+                time.sleep(RETRY_WAIT)
+                st = _put_back(vol, buf, chk, pos[i], data[i])
+            if st in ("refused", "blocked", "locked"):
                 if not vol.alive():
                     raise DeviceDisconnected()
                 refused += 1
-            elif st == "unconfirmed" and res.cells[i] in ("good", "written"):   # must hold it again
+                locked, broke = locked or st == "locked", broke or st == "refused"
+            elif st == "unconfirmed" and (i not in noisy or _holds_test_data(vol, chk, judge, pos[i], data[i])):
                 for _ in range(2):
                     st = _put_back(vol, buf, chk, pos[i], data[i])
                     if st == "ok":
                         break
-                if st != "ok":
+                if st != "ok" and (i not in noisy or _holds_test_data(vol, chk, judge, pos[i], data[i])):
                     res.restore_problems += 1
-                    try:
-                        vol.read(chk, pos[i], self.size)
-                        state = judge.state(bytes(chk.view), data[i], pos[i])
-                    except WinIOError:
-                        state = "ours"                # can't tell: keep the saved data to be safe
-                    if state == "ours":
-                        keep += 1
-                    elif res.cells[i] == "good":
+                    keep += 1
+                    if res.cells[i] == "good":
                         lost += 1
                         self._mark(i, "bad")
                         res.bad_bytes += self.size
-                    else:
-                        unchecked += 1
             self.progress((k + 1) * self.size, len(pos) * self.size, t0)
+        # Look once more before the saved data is given up: a drive can repeat from memory what it didn't store.
+        if not refused and not keep:
+            for i in sorted(self._touched - noisy):
+                if not _settled(vol, chk, pos[i], data[i]):
+                    if not vol.alive():
+                        raise DeviceDisconnected()
+                    res.restore_problems += 1
+                    keep += 1
+                    if res.cells[i] == "good":
+                        lost += 1
+                        self._mark(i, "bad")
+                        res.bad_bytes += self.size
+        if keep:
+            for i in self._touched - noisy:
+                if not _settled(vol, chk, pos[i], data[i]):
+                    held = _held(vol, chk, pos[i], self.size)
+                    if held:
+                        self._left[str(i)] = held
+        if locked and not res.write_errors:
+            self._locked_itself()
+        elif broke:
+            res.write_errors += 1                # the drive's own error, so it can't pass
         if refused:
             res.notes.append(f"{refused} spot(s) could not be written back.")
         if keep:
-            res.notes.append(f"{keep} working spot(s) still held test data after restoring.")
+            res.notes.append(f"{keep} spot(s) did not take their original data back.")
         if lost:
             res.notes.append(f"{lost} spot(s) that passed the test could not store their original data again "
                              "afterwards, so the drive is faulty there.")
-        if unchecked:
-            res.notes.append(f"{unchecked} spot(s) that were not checked before the test stopped could not store "
-                             "their original data again, which suggests a fault there.")
         return refused == 0 and keep == 0
