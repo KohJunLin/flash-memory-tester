@@ -1146,6 +1146,23 @@ def report_suite():
                       tested_bytes=8 * GiB, bad_bytes=7 * GiB, first_bad_offset=GiB, cells=["bad"] * 128)
     a = report.analyse(wrap_files, None)
     check("wrap-around with files: failed area excludes files", a["failed"] == 7 * GiB, a["failed"])
+    # The real fake card: 4.25 GB real, and 1 GB of used space. Where that 1 GB is changes what the report may say.
+    fb = 4_252_155_904
+    files = dict(base, drive=whole, existing_bytes=10**9, planned_bytes=30 * 10**9, tested_bytes=6 * GiB,
+                 bad_bytes=6 * GiB - fb, first_bad_offset=fb, first_bad_place=fb, stopped_early=True,
+                 garbage_sectors=(6 * GiB - fb) // 4096, cells=["good"] * 18 + ["bad"] * 8 + ["untested"] * 102)
+    a, page = report.analyse(files, None), report.build_html(files)
+    check("files beyond the real memory: says they're probably damaged", a["kind"] == "fake" and a["usable"] == fb and
+          a["files_beyond"] == 10**9 and "are probably damaged" in page, a["files_beyond"])
+    check("...and the map shows them as a block of their own", 'class="files c-x"' in page and
+          "Existing files (not tested)" in page and "comes after" not in page)
+    inside = dict(files, first_bad_offset=fb - 10**9, bad_bytes=6 * GiB - fb + 10**9)
+    a, page = report.analyse(inside, None), report.build_html(inside)
+    check("files inside the real memory: only says they may be damaged", a["files_beyond"] == 0 and
+          "may already be damaged" in page, a["files_beyond"])
+    half = dict(files, first_bad_offset=fb - 5 * 10**8, bad_bytes=6 * GiB - fb + 5 * 10**8)
+    check("files partly beyond: counts only that part", report.analyse(half, None)["files_beyond"] == 5 * 10**8)
+    check("no files on the drive: no files block", 'class="files c-x"' not in report.build_html(dict(files, existing_bytes=0)))
 
 
 if __name__ == "__main__":

@@ -126,6 +126,32 @@ def fake_with_files():
                 garbage_sectors=(tested - fb) // 4096, cells=cells)
 
 
+def fake_with_files_beyond():
+    """The real 32 GB fake card (4.25 GB real) in 1.2.0: 1 GB of used space lay beyond the real memory."""
+    tested, planned, fb = 6_442_450_944, 32_480_000_000, 4_252_155_904
+    cells = ["good"] * 16 + ["partial"] + ["bad"] * 9 + ["untested"] * 102
+    return base(drive=dict(DRIVE, free=planned + 64 * 2**20), tested_bytes=tested, planned_bytes=planned,
+                existing_bytes=1_000_439_808, bad_bytes=tested - fb, first_bad_offset=fb, first_bad_place=fb,
+                garbage_sectors=(tested - fb) // 4096, cells=cells, stopped_early=True, checks=6)
+
+
+def fake_long_notes():
+    """As above with the most notes a report shows: page 1 must still fit."""
+    note = ("This is a long note of the kind the full test adds when something unusual happened, such as Windows not "
+            "starting at the beginning of the drive, which keeps the test from stopping early.")
+    return dict(fake_with_files_beyond(), notes=[f"{i}. {note}" for i in range(1, 7)], write_errors=3)
+
+
+def fake_mostly_full():
+    """A 32 GB fake with 31 GB real, 24 GB of it used by files: the files block is at its widest."""
+    existing, tested = 24_000_000_000, 9_000_000_000
+    fb = 7_000_000_000
+    cells = ["good" if (i + 1) * tested / 128 <= fb else "bad" for i in range(128)]
+    return base(drive=dict(DRIVE, free=tested + 64 * 2**20), tested_bytes=tested, planned_bytes=tested,
+                existing_bytes=existing, bad_bytes=tested - fb, first_bad_offset=fb, first_bad_place=existing + fb,
+                garbage_sectors=(tested - fb) // 4096, cells=cells)
+
+
 if __name__ == "__main__":
     out = sys.argv[1]
     for name, r, brand, cap in [("fake", full_fake(), "Kingston Canvas Select Plus", 32),
@@ -141,6 +167,9 @@ if __name__ == "__main__":
                                 ("partial", partial_pass(), "Raspberry Pi card", 32),
                                 ("disconnected", disconnected(), "SanDisk Ultra", 32),
                                 ("readonly", read_only(), "Strontium", 8),
-                                ("fakefiles", fake_with_files(), "NoName Extreme", 32)]:
+                                ("fakefiles", fake_with_files(), "NoName Extreme", 32),
+                                ("filesbeyond", fake_with_files_beyond(), "Files beyond", 32),
+                                ("longnotes", fake_long_notes(), "Long notes", 32),
+                                ("mostlyfull", fake_mostly_full(), "Mostly full", 32)]:
         path, a = report.save_report(r, brand, cap, folder=out)
         print(name, a["kind"], path)

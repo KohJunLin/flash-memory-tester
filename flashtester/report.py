@@ -175,6 +175,9 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
         place = r.get("first_bad_place")
         end = place if fb is not None and place is not None and fb <= place <= space else existing + (fb or 0)
         a["usable"] = end if fake else max(tested - bad, 0)
+        # Real memory not holding test data holds existing files. Files that don't fit there lie beyond it.
+        beyond = existing - max(end - (fb or 0), 0)
+        a["files_beyond"] = beyond if fake and beyond > max(0.05 * existing, 64 * 2**20) else 0
         a["usable_text"] = (f"≈ {gb(a['usable'], 1)}" if a["has_existing"] else gb(a["usable"]))
         a["failed"] = bad
         if a["displaced"]:
@@ -269,9 +272,15 @@ p { margin:0 0 2mm; } ul { margin:0 0 2mm; padding-left:5mm; } li { margin-botto
 .cells { display:grid; grid-template-columns:repeat(64,1fr); gap:.45mm; margin-top:2mm; }
 .cell { height:9mm; border-radius:.4mm; }
 .c-g { background:var(--good); } .c-b { background:var(--bad); } .c-p { background:var(--warn); } .c-u { background:var(--un); }
+.dense { font-size:8.9pt; } .dense h2 { margin-top:4mm; } .dense li { margin-bottom:.7mm; }
+.dense2 { font-size:7.8pt; line-height:1.38; } .dense2 h2 { margin:3mm 0 1mm; } .dense2 li { margin-bottom:.4mm; }
+.dense2 .stats { margin-top:3mm; } .dense2 .stat { padding:2mm 3mm; } .dense2 .verdict { padding:3mm 4mm; }
+.mapwrap { display:flex; gap:3mm; } .mapwrap .free { flex:1 1 0; min-width:0; }
+.files { height:9mm; margin-top:2mm; border-radius:.4mm; }
+.c-x { border:1px solid #8a94a3; background:repeating-linear-gradient(45deg, #fff 0 .7mm, #aab2be .7mm 1.4mm); }
 .axis { position:relative; height:4mm; font-size:7.6pt; color:var(--muted); margin-top:1mm; }
 .axis span { position:absolute; top:0; white-space:nowrap; }
-.legend { display:flex; flex-wrap:wrap; gap:2mm 6mm; font-size:8.2pt; color:var(--muted); margin-top:1.5mm; }
+.legend { display:flex; flex-wrap:wrap; gap:1mm 5mm; font-size:8.2pt; color:var(--muted); margin-top:1.5mm; }
 .sw { display:inline-block; width:3mm; height:3mm; border-radius:.5mm; vertical-align:-.4mm; margin-right:1.5mm; }
 .steps { counter-reset:s; list-style:none; padding:0; }
 .steps li { counter-increment:s; position:relative; padding-left:8mm; margin-bottom:2mm; }
@@ -510,31 +519,46 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     marker = ""
     axis_h = ""
     span_bytes = (d.get("partition_length") or d.get("total")) if quick else planned
+    # Existing files get a block of their own, to scale unless that would leave too little room for the map.
+    files_share = min(max(a["existing"] / ((a["existing"] + (span_bytes or 0)) or 1), 0.015), 0.45) if a["has_existing"] else 0
+    if a["has_existing"]:
+        legend.append('<span><span class="sw c-x"></span>Existing files (not tested)</span>')
     if (kind == "fake" or (kind == "incomplete" and a.get("fake_so_far"))) and a.get("usable") and span_bytes \
             and not a["displaced"]:
         frac = (a["usable"] if quick or a["wrap"] else r["first_bad_offset"]) / span_bytes
         if a["wrap"]:
             frac -= a["existing"] / span_bytes
         left = min(max(frac * 100 - 0.4, 0), 70)
-        # Too close to the start label: drop the marker to a second line.
-        low = left < (16 if a["has_existing"] else 10)
+        # Too close to the start label, or too long to fit between the labels: drop the marker to a second line.
+        low = left < 10 or a["has_existing"]
         pos_css = f"left:{left:.1f}%" + (";top:4mm" if low else "")
-        text = (f"≈ {gb(a['usable'], 2)} from the start of the drive" if a["has_existing"] else f"≈ {gb(a['usable'], 2)}")
-        marker = f'<span style="{pos_css}">↑ real storage ends here ({text})</span>'
+        marker = f'<span style="{pos_css}">↑ real storage ends here (≈ {gb(a["usable"], 2)})</span>'
+        if a["has_existing"]:
+            text = f"real storage ends here (≈ {gb(a['usable'], 2)} from the start of the drive)"
+            frac = min(max(frac, 0), 1)
+            # The text is about 75 mm long and the page 174 mm wide: near the right edge, put it before the arrow.
+            if frac * 171 * (1 - files_share) + 75 > 174:
+                marker = f'<span style="right:{(1 - frac) * 100:.1f}%;top:4mm">{text} ↑</span>'
+            else:
+                marker = f'<span style="left:{max(frac * 100 - 0.4, 0):.1f}%;top:4mm">↑ {text}</span>'
         axis_h = "8mm" if low else ""
     map_span = gb(span_bytes)
     if a["has_existing"]:
-        map_intro = (f"The map shows the drive’s free space, divided into 64 equal sections. It comes after the "
-                     f"{gb(a['existing'])} used by existing files, which is not shown")
+        map_intro = ("The map shows the drive’s free space, divided into 64 equal sections. The striped block stands for "
+                     f"the {gb(a['existing'])} used by existing files. They can be anywhere on the drive, so it is shown "
+                     "separately" + (", not to scale" if files_share == 0.45 else ""))
         axis_start = "Start of free space"
     else:
         map_intro = ("The map shows the drive from start to end"
                      + (" (each square stands for a group of the spots checked)" if quick else ", divided into 64 equal sections"))
         axis_start = "Start of drive"
+    files_open = '<div class="mapwrap"><div class="free">' if a["has_existing"] else ""
+    files_close = (f'</div><div class="files c-x" style="flex:0 0 {files_share * 100:.1f}%"></div></div>'
+                   if a["has_existing"] else "")
     map_html = f"""
   <p>{map_intro}.</p>
-  <div class="cells">{cells_html}</div>
-  <div class="axis"{f' style="height:{axis_h}"' if axis_h else ''}><span style="left:0">{axis_start}</span>{marker}<span style="right:0">End ({map_span}{' of free space' if a['has_existing'] else ''})</span></div>
+  {files_open}<div class="cells">{cells_html}</div>
+  <div class="axis"{f' style="height:{axis_h}"' if axis_h else ''}><span style="left:0">{axis_start}</span>{marker}<span style="right:0">End ({map_span}{' of free space' if a['has_existing'] else ''})</span></div>{files_close}
   <div class="legend">{''.join(legend)}</div>"""
     if kind == "error":
         map_html = "\n  <p>Nothing, because the test did not get as far as checking the drive.</p>"
@@ -626,9 +650,17 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         f.append("<b>Your existing files may be damaged or gone</b>, because older data is lost first. Check the "
                  "important ones.")
     elif kind == "fake" and not quick and a["has_existing"] and r["aliased_sectors"] == 0:
-        f.append("<b>Your existing files may already be damaged</b> if any of them were saved beyond the real "
-                 "storage. Check that the important ones still open.")
+        if a["files_beyond"]:
+            part = "Nearly all" if a["files_beyond"] > 0.95 * a["existing"] else f"About {gb(a['files_beyond'])}"
+            f.append(f"<b>Some of your existing files are probably damaged.</b> {part} of the {gb(a['existing'])} they "
+                     "take up appears to be beyond the real storage. Check that the important ones still open.")
+        else:
+            f.append("<b>Your existing files may already be damaged</b> if any of them were saved beyond the real "
+                     "storage. Check that the important ones still open.")
     findings = "".join(f"<li>{x}</li>" for x in f)
+    # The page has a fixed height and cuts off what doesn't fit, so a long list gets smaller text.
+    lines = sum(len(re.sub(r"<[^>]+>", "", x)) // 110 + 1 for x in f)
+    dense = " dense2" if lines > 15 else " dense" if lines > 10 else ""
 
     # ---------- what it means / next steps
     if kind == "fake":
@@ -831,7 +863,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
 <html lang="en"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>Flash Memory Test Report</title><style>{CSS}</style></head>
 <body>
-<section class="page">
+<section class="page{dense}">
   <header class="top">
     <p class="eyebrow">SD card and USB drive test</p>
     <h1>Flash Memory Test Report</h1>
