@@ -452,8 +452,10 @@ removed. Errors from deleting files on the drive don't include the file's name.
   If it isn't, the full test leaves the other drive completely alone (including any test folder of its
   own).
 - **Failed drives that ignore writes** (read-only without reporting it): detected by both tests.
-- **Drives that already hold files**: the full test can only use free space, so the report shows where
-  that starts and adds the space taken by files to the real-capacity estimate. If files fill most of
+- **Drives that already hold files**: the full test can only use free space, so the report's map shows
+  the files as a separate block. On a fake, the real capacity is taken from where the first lost data was
+  on the drive. If Windows can't tell, the space taken by files is added to the test data that was kept.
+  The report also says if part of the files appears to be beyond the real memory. If files fill most of
   the drive, a fake whose real memory is already full can look like a read-only drive; the report says so.
 - **Links on the drive**: the full test never follows links (junctions or symbolic links) on the
   drive, so a prepared drive can't make it write to or delete from the PC.
@@ -532,8 +534,10 @@ damaged, edited, old-format or mismatched backup to a drive, or over data saved 
 - `tools/make_icon.py`: draws the app icon
 - `tools/notices-header.txt`: the start of `THIRD-PARTY-NOTICES.txt`
 - `tools/build-requirements.txt`: the build tools, pinned by hash
-- `assets/`: the icon
+- `assets/`: the icon and the README's images
 - `tests/`: the simulated-drive tests and sample reports
+- `docs/SPEC.md`: the rules the app must follow, and why; read it before changing the app
+- `CLAUDE.md`: working instructions for AI coding agents
 - `LICENSE`: the MIT licence
 
 ## Licence
