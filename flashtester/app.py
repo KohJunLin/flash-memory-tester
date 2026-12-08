@@ -161,7 +161,7 @@ class App(tk.Tk):
                                         state="normal" if QUICK_TEST_ENABLED else "disabled")
         self.quick_rb.pack(anchor="w")
         ttk.Label(outer, text="Checks 256 spots spread over the whole drive, from start to end, and puts the "
-                              "original data back. Finds most fakes; a full test is surer. Files on the drive are kept."
+                              "original data back. Finds most capacity fakes; a full test is surer. Files on the drive are kept."
                   if QUICK_TEST_ENABLED else
                   "Turned off while it is being made safer. Use the full test, which checks every byte.",
                   style="Hint.TLabel", wraplength=740).pack(anchor="w", padx=(22, 0))
@@ -574,7 +574,7 @@ class App(tk.Tk):
         self.last_report = path
         if analysis:
             kind = analysis["kind"]
-            text = {"pass": "Passed: no problems found.",
+            text = {"pass": "Passed: no storage problems found. This doesn’t prove the drive is genuine (see the report).",
                     "partial_pass": "Passed for the part tested, but only part of the drive could be reached.",
                     "fake": f"Not genuine: only about {winio.fmt_gb(analysis.get('usable'), 1)} of the drive actually works.",
                     "faulty": "Faulty: parts of the drive do not store data reliably.",

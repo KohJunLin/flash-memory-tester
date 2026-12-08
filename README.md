@@ -7,9 +7,12 @@ Cheap memory cards and USB drives bought online are often fake. A fake one claim
 128 GB, but really holds much less. It seems to work until that real limit is reached. After that,
 new photos and files look saved but are lost. This app finds out before you lose anything.
 
+It can't tell you that a drive is genuine. Some counterfeits really hold what they claim but use slower
+or lower-quality memory, and those can pass. See [What a pass doesn't tell you](#what-a-pass-doesnt-tell-you).
+
 **Highlights**
 
-- **Two tests:** a quick test that spots most fakes in minutes, and a full test that checks every
+- **Two tests:** a quick test that spots most fake-capacity drives in minutes, and a full test that checks every
   byte of free space and measures the drive's real capacity.
 - **Keeps your files:** the quick test saves the parts of the drive it tests and puts them back
   afterwards. The full test uses only free space and leaves your files alone, unless you choose to
@@ -110,13 +113,13 @@ mouse button and choose **Eject**, then remove it.
 |---|---|---|
 | Time | Usually 1–5 minutes (under a minute on a fast drive, 10–15 minutes on a very slow one) | Long: about 10 minutes for a fast 16 GB drive, up to 2 hours for a slow 32 GB drive, many hours for 256 GB. Stops early once a fake has lost enough data |
 | What it checks | 256 spots spread over the drive | Every part of the free space |
-| Finds fake drives | Most of them | Yes, when the drive is empty |
+| Finds fake capacity | Usually | Yes, when the drive is empty |
 | Finds small faulty areas | Can miss them | Yes |
 | Your files | Kept | Kept, unless you tick *Delete all files on the drive first* |
 
-**Start with the quick test.** It catches most fakes in minutes. A few fakes can pass it, because they
-only start losing data once their small real memory is full. If you want to be sure, or you plan to store
-important photos on the drive, run the full test as well.
+**Start with the quick test.** It catches most fake-capacity drives in minutes. A few can pass it, because
+they only start losing data once their small real memory is full. For a surer result, or if you plan to
+store important photos on the drive, run the full test as well.
 
 The full test only checks the drive's **free space**. To check the whole drive, copy your files off
 first, then tick **Delete all files on the drive first, so the whole drive is tested**. The app asks
@@ -126,12 +129,12 @@ you twice before it deletes anything. Deleted files do not go to the Recycle Bin
 
 | Result | What it means | What to do |
 |---|---|---|
-| **Passed** | The drive works across all the space tested. | Use it normally. Keep backups of important files, as with any storage. After a quick test, run a full test if you want complete certainty. |
+| **Passed** | The drive stored data correctly everywhere it was tested. This doesn't prove it is genuine: see *What a pass doesn't tell you* below. | Use it normally, unless you have other reasons to doubt it. Keep backups of important files, as with any storage. After a quick test, run a full test for a surer result. |
 | **Passed for the part tested** | The part Windows can reach works, but Windows can only reach part of the drive (less than 90%). A fake drive could still pass like this. | Back up the drive using the device it came from (camera, Raspberry Pi), since Windows can't read the hidden part. Then erase it with the free *SD Card Formatter* app from the SD Association so the whole card is usable, and test again. |
 | **Passed, but possibly fake** | The spots checked work, but the drive reports a round size often seen on fakes, and some fakes pass a quick test. | Copy important files off. Then run a full test with *Delete all files on the drive first* ticked to find out. |
 | **Not genuine (fake capacity)** | The drive holds much less than it claims. The report says roughly how much really works. | Stop using it for anything you want to keep. Ask the seller for a refund and report the listing. Keep the report, packaging and proof of purchase as evidence. |
 | **Faulty** | Parts of the drive do not store data reliably. | Copy important files off and check they open. Stop using the drive. Ask for a warranty replacement. |
-| **Faulty, possibly fake** | Parts of the drive do not store data reliably, and there are signs it may hold less than it claims: a suspicious size, or a large share of the test data lost. | Copy important files off and check they open. Stop using the drive and ask for a refund. If you want to know for sure, run a full test once your files are safe. |
+| **Faulty, possibly fake** | Parts of the drive do not store data reliably, and there are signs it may hold less than it claims: a suspicious size, a large share of the test data lost, or errors on almost everything from one point onwards. | Copy important files off and check they open. Stop using the drive and ask for a refund. If you want to know for sure, run a full test once your files are safe. |
 | **Faulty (not saving data)** | The drive no longer saves anything new. It has usually locked itself read-only because it is worn out or broken. | Copy your files off now, while they can still be read. The drive can't be repaired. Ask for a warranty replacement. |
 | **Test incomplete** / **Stopped** | The test was cancelled, the drive was disconnected, or something interrupted it. The report covers only what was checked. | Run the test again and let it finish. If the drive keeps disconnecting, try another USB port or reader. A drive that keeps dropping out can itself be faulty or fake. |
 | **The test could not run** | Nothing was tested. A message box gives the reason. The report says "Nothing was tested" and gives next steps for that reason. | Follow the report's next steps, or see *Problems and fixes* below. |
@@ -151,6 +154,21 @@ recommended next steps.
 <p align="center">
   <em>The report from a full test of a fake 32 GB card. Click a page to see it full size.</em>
 </p>
+
+### What a pass doesn't tell you
+
+A pass means the drive stored data correctly everywhere it was tested. It doesn't mean the drive is genuine.
+Some counterfeits have their full capacity but cheat in other ways, such as:
+
+- slower memory than the label promises
+- used or low-quality memory that wears out sooner
+- a well-known brand's name on a cheaper drive
+
+The app doesn't try to detect these. Speed depends on the card reader, the USB port and the PC as much as on
+the drive, and wear only shows after long use. So the speeds in the report are for information only.
+
+If the price was far below the usual, the packaging looks wrong, or the drive is much slower than its label
+says, ask the brand's customer support whether it is genuine, even if it passed.
 
 ### Where are my reports?
 
@@ -377,9 +395,9 @@ real capacity.
 |---|---|
 | Passed | Everything read back exactly as written |
 | Passed for the part tested | No errors, but the partition covers less than 90% of the device, so the rest wasn't tested |
-| Not genuine (fake capacity) | Storage works up to a point, then (almost) everything above it fails, or the drive wraps around and overwrites its own start, or (full test) it drops its oldest data as more is written. In both tests the failing part must start below 97% of what was tested (the full test also needs at least 1% to fail): failures only in the last few percent are a fault, not fake capacity, and the report says so |
+| Not genuine (fake capacity) | Storage works up to a point, then (almost) everything above it fails, or the drive wraps around and overwrites its own start, or (full test) it drops its oldest data as more is written. In both tests the failing part must start below 97% of what was tested (the full test also needs at least 1% to fail): failures only in the last few percent are a fault, not fake capacity, and the report says so. If the drive reported errors for more than half of what failed, it is *Faulty, possibly fake* instead, because fakes usually lose data silently |
 | Faulty | Errors that don't fit the fake pattern above, or areas that can't be read |
-| Passed, but possibly fake / Faulty, possibly fake | A quick test that passed or found faults, on a drive whose size is a multiple of 1,000 MiB or 1 GiB and 0–10% above a size drives are sold as (for example 32,000 MiB as "32 GB"). Also a faulty drive, in either test, that silently lost at least 25% of the data checked |
+| Passed, but possibly fake / Faulty, possibly fake | A quick test that passed or found faults, on a drive whose size is a multiple of 1,000 MiB or 1 GiB and 0–10% above a size drives are sold as (for example 32,000 MiB as "32 GB"). Also a faulty drive, in either test, that silently lost at least 25% of the data checked, or that failed like a fake but mostly with reported errors |
 | Faulty (not saving data) | Nothing written was kept, not even at the start: the drive has failed, usually by silently locking itself read-only |
 | Test incomplete | Cancelled or drive disconnected (also before anything was checked), or an error after testing began; the report covers only what was actually checked |
 | Test could not run | An error stopped the test before anything was checked. A run that didn't finish, wasn't cancelled and didn't lose the drive always counts as an error, even if the error had no message |
@@ -464,6 +482,9 @@ removed. Errors from deleting files on the drive don't include the file's name.
 
 ### Known limitations
 
+- **Counterfeits with their full capacity** (slow, worn or relabelled memory) are out of scope. The app doesn't
+  control the reader, port or PC, so its speed measurements can't be used as evidence, and endurance can't be
+  measured without wearing the drive out. The report says that a pass doesn't prove a drive is genuine.
 - **Other programs:** the quick test needs the drive to itself; close other programs using the drive
   first.
 - **Capacity field** takes GB only (type `1000` for a 1 TB drive).
@@ -485,7 +506,8 @@ removed. Errors from deleting files on the drive don't include the file's name.
   30 s, run both from Python and from the built exe; the whole card was bit-for-bit identical
   afterwards). With 1.2.0, a fake 32 GB card with 4.25 GB of real memory: the full test stopped early and
   gave the right capacity in about 15 minutes instead of 75, also run straight after another test, with
-  files on the card (all intact afterwards) and from the built exe; the quick test took about 90 s. Fakes
+  files on the card (all intact afterwards) and from the built exe; the quick test took about 90 s.
+  The same full test passed the genuine 16 GB card in 7 minutes, filling it completely. Fakes
   that keep only the newest data have been checked in simulation only. The "could not run" report was produced for real when security software blocked the
   quick test; the HTML fallback and the other error cases have been checked in simulation only.
 

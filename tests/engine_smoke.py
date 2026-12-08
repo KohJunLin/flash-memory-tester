@@ -626,6 +626,10 @@ def quick_suite(base):
           f"{a['kind']} err={r.fatal_error}")
     check("unreadable spots counted", r.unreadable_samples >= 3, r.unreadable_samples)
     check("data restored around unreadable spots", not dev.damaged_sectors(), len(dev.damaged_sectors()))
+    dev = SimVolume(L, unreadable=[(L // 2, L)])
+    r, a, pend = run_quick(base, dev)
+    check("second half unreadable: 'faulty, possibly fake', not 'not genuine'", a["label"] == "Faulty, possibly fake" and
+          r.read_errors > 100, f"{a['label']} {r.read_errors}")
 
     dev = SimVolume(L, write_protect=True)
     r, a, pend = run_quick(base, dev)
@@ -1133,6 +1137,19 @@ def report_suite():
     a = report.analyse(newest, None)
     check("full test, only the newest data kept: 'faulty, possibly fake'", a["label"] == "Faulty, possibly fake", a["label"])
     report.build_html(newest)
+    half = 16 * GiB
+    for early in (False, True):
+        how = "stopped early" if early else "filled"
+        errs = dict(base, drive=whole, tested_bytes=28 * GiB, bad_bytes=12 * GiB, first_bad_offset=half, stopped_early=early,
+                    garbage_sectors=12 * GiB // 4096, read_errors=12 * GiB // (4 * MiB), cells=["good"] * 73 + ["bad"] * 55)
+        a, page = report.analyse(errs, None), report.build_html(errs)
+        check(f"full test ({how}), read errors from one point on: 'faulty, possibly fake'", a["label"] ==
+              "Faulty, possibly fake" and "not in one block" not in page and "17.2 GB onwards" in page, a["label"])
+        silent = dict(errs, read_errors=10)
+        check(f"full test ({how}), the same loss but silent: 'not genuine'", report.analyse(silent, None)["kind"] == "fake")
+    passed = report.build_html(dict(base, drive=whole))
+    check("a pass says it doesn't prove the drive is genuine", "doesn’t prove the drive is genuine" in passed and
+          "certain" not in passed)
     few = dict(base, drive=whole, bad_bytes=MiB, first_bad_offset=5 * MiB, garbage_sectors=256)
     check("a few scattered errors: plain 'faulty'", report.analyse(few, None)["label"] == "Faulty")
     check("unreadable card isn't called possibly fake", report.analyse(unreadable, None)["label"] == "Faulty")

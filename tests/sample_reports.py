@@ -135,6 +135,21 @@ def fake_with_files_beyond():
                 garbage_sectors=(tested - fb) // 4096, cells=cells, stopped_early=True, checks=6)
 
 
+def quick_pass():
+    d = dict(DRIVE, disk_size=31914983424, total=31910789120, partition_length=31910789120)
+    return base(mode="quick", drive=d, finished="2026-12-04T13:00:40", tested_bytes=256 * 2**20, samples=256,
+                checked_samples=256, sample_size=2**20, cells=["good"] * 256, write_seconds=8, read_seconds=4,
+                write_speed=33e6, read_speed=80e6, read_speed_good=80e6)
+
+
+def errors_from_half():
+    """A drive that gives read errors on its whole second half."""
+    d = dict(DRIVE, disk_size=31914983424, total=31910789120)
+    tested, fb = 31_843_155_968, 15_921_577_984
+    return base(drive=d, tested_bytes=tested, bad_bytes=tested - fb, first_bad_offset=fb, cells=["good"] * 64 + ["bad"] * 64,
+                garbage_sectors=(tested - fb) // 4096, read_errors=(tested - fb) // (4 * 2**20))
+
+
 def fake_long_notes():
     """As above with the most notes a report shows: page 1 must still fit."""
     note = ("This is a long note of the kind the full test adds when something unusual happened, such as Windows not "
@@ -169,6 +184,8 @@ if __name__ == "__main__":
                                 ("readonly", read_only(), "Strontium", 8),
                                 ("fakefiles", fake_with_files(), "NoName Extreme", 32),
                                 ("filesbeyond", fake_with_files_beyond(), "Files beyond", 32),
+                                ("quickpass", quick_pass(), "Quick pass", 32),
+                                ("errors", errors_from_half(), "Errors half", 32),
                                 ("longnotes", fake_long_notes(), "Long notes", 32),
                                 ("mostlyfull", fake_mostly_full(), "Mostly full", 32)]:
         path, a = report.save_report(r, brand, cap, folder=out)

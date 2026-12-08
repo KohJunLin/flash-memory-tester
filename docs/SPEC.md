@@ -13,12 +13,13 @@ maintainer's decision. Update this file in the same commit.
 ## 1. Purpose and scope
 
 The app answers one question for a non-technical person: **does this SD card or USB drive really hold what it
-says, and can I trust it?** It answers with a plain verdict and a two-page report that can be shown to a seller.
+says, and does it store data correctly?** It doesn't answer "is it genuine?": see V9. It answers with a plain verdict and a two-page report that can be shown to a seller.
 
 | In scope | Out of scope |
 |---|---|
 | Removable drives with a drive letter and a readable file system | Hard drives and SSDs that Windows reports as fixed disks |
 | Fake capacity, faults, drives that silently stopped saving | Repairing or reformatting drives, or restoring their real size |
+| Showing speeds, for information only | Detecting counterfeits that have their full capacity but are slow, worn, low-quality or relabelled |
 | Windows 11, as a single exe that needs no installation | Other systems; installers; administrator rights |
 | Working offline | Accounts, telemetry, update checks, any network use |
 | Putting back data the quick test itself moved | Recovering files that were already lost |
@@ -84,8 +85,13 @@ These must always hold. A change that weakens one needs the maintainer's explici
 | Wrap-around fake | Writes past the real capacity land on earlier data | Usually | Yes |
 | Fake that fills as it is written to | Any address works until the small real memory is full | **No**: only warns if the size is suspicious | Yes |
 | Fake that keeps only the newest data | Drops the oldest data to make room | **No**: only warns if the size is suspicious | Yes. "Not genuine" if the loss is seen happening, otherwise "possibly fake" |
+| Counterfeit with its full capacity | Stores everything, but is slow, wears out early or carries a false brand | **Out of scope**: passes | **Out of scope**: passes |
 | Failed, silently read-only | Accepts writes, keeps none | Yes | Yes |
 | Worn or faulty | Errors here and there | Only at the spots sampled | Yes, in the free space |
+
+**Counterfeits with their full capacity are out of scope on purpose.** The app doesn't control the card reader, USB port
+or PC, so a slow result says little about the drive. Endurance can't be measured without wearing the drive out. Don't add
+speed ratings, speed-based warnings or endurance estimates: they would accuse genuine drives and clear bad ones.
 
 **No quick test can rule out the two kinds marked "No".** It would have to write more than the drive really holds.
 Don't claim otherwise anywhere, and don't try to fix it with more spots.
@@ -103,9 +109,9 @@ README's verdict table and in that function.
 | Passed | The test finished and everything checked read back exactly |
 | Passed for the part tested | As above, but the drive letter covers less than 90% of the device |
 | Passed, but possibly fake | Quick test passed, but the size is suspicious (`suspicious_size`) |
-| Not genuine (fake capacity) | Evidence of *missing* memory: a working part then (almost) all failing, wrap-around, or old data seen disappearing |
+| Not genuine (fake capacity) | Evidence of *missing* memory: a working part then (almost) all silently lost, wrap-around, or old data seen disappearing |
 | Faulty | Errors that don't fit a fake |
-| Faulty, possibly fake | Faulty, and either a suspicious size (quick test) or at least 25% silently lost |
+| Faulty, possibly fake | Faulty, and one of: a suspicious size (quick test), at least 25% silently lost, or the pattern of a fake but mostly with reported errors (`errors_from`) |
 | Faulty (not saving data) | Nothing written was kept, not even at the start |
 | Test incomplete | Cancelled, disconnected or failed part-way; covers only what was checked |
 | Test could not run | Stopped before anything was checked |
@@ -115,8 +121,9 @@ README's verdict table and in that function.
 - **V2. An unfinished test can never read as a pass**, even if the error had no message.
 - **V3. Problems that aren't the drive's fault never count against it**: unplugged, blocked by security software or a
   policy, in use, or the PC's disk full.
-- **V4. Unreadable is faulty, not fake.** Fakes usually lose data silently; failing drives usually report errors. *The code
-  doesn't fully follow this yet: see section 9.*
+- **V4. Reported errors point to a fault, silent loss to a fake.** If the drive reported errors for more than half of what
+  failed, the verdict is never "Not genuine", unless wrap-around proves it. If everything fails from one point on, it is
+  "Faulty, possibly fake", because some fakes may report errors above their real capacity.
 - **V5. Failures only in the last few percent are a fault**, not fake capacity.
 - **V6. Samples alone never decide a full test.** After stopping early, it reads back everything it wrote. If that finds
   nothing wrong, there is no verdict.
@@ -124,6 +131,9 @@ README's verdict table and in that function.
   read back.
 - **V8. State only what was measured.** If something is an estimate or a likely explanation, say so. For example, the app
   doesn't look up where existing files are, so the map shows them as a separate block.
+
+- **V9. A pass never means "genuine".** It means data was stored correctly where it was tested. The window, the report and
+  the README must say so wherever they explain a pass, and must not use words such as "authentic" or "certain".
 
 ## 5. Decisions and why
 
@@ -155,7 +165,7 @@ These look like things to simplify. Each is there for a reason, often because so
 - **W2.** Say "card or USB drive" when first mentioning it, then "drive". Use "card" only for things specific to cards.
 - **W3.** Use British spelling and decimal units (1 GB = 1,000,000,000 bytes), as on drive labels.
 - **W4.** Show errors in plain words, never as Python or Windows codes alone, and never blank.
-- **W5.** Never promise that the quick test finds every fake.
+- **W5.** Never promise that a test finds every fake. Say "fake capacity" when that is what is meant.
 - **W6.** Name Windows 11 as the only supported system. Nothing else has been tested.
 - **W7.** The window, the report and the README must agree. A change to a verdict or limit usually affects all three.
 
@@ -167,13 +177,14 @@ can't show how Windows or a real controller behaves: D5, D10 and D15 were all fo
 | Tested for real | Result |
 |---|---|
 | Fake 32 GB card, 4.25 GB real, discarding (1.2.0) | Both tests: not genuine, right capacity. Full test also straight after another, with files on the card, and from the built exe |
+| Genuine 16 GB card, empty (the 1.2.0 full test, run from Python) | Passed in 7 minutes: filled completely, nothing lost in 8 checks along the way, no errors |
 | Genuine 16 GB card (before 1.2.0) | Both tests passed. After the quick test the whole card was bit-for-bit identical |
 | Failed 8 GB card, silently read-only (before 1.2.0) | Full test: detected |
 | Security software blocking the quick test | Stopped with nothing changed, and the report said why |
 
 **Not yet tested on real hardware:**
 
-- 1.2.0's full test on a genuine drive
+- drives that report errors from one point to the end (V4)
 - wrap-around fakes
 - fakes that keep only the newest data, or fill as they are written to
 - the HTML fallback in its current form, and most error cases
@@ -185,6 +196,7 @@ Update this section whenever a real drive is tested. Don't describe simulated re
 These are accepted, not bugs. The full list is in the README under *Known limitations*.
 
 - A genuine drive's full test takes as long as writing and reading all its free space.
+- A counterfeit with its full capacity passes both tests (section 3).
 - The quick test can miss small faults between spots, and the two kinds of fake in section 3.
 - Card readers often give every card the same serial, so a swapped card of the same size, format and label can't always
   be noticed.
@@ -194,7 +206,4 @@ These are accepted, not bugs. The full list is in the README under *Known limita
 
 For the maintainer to decide. Remove an entry once it is settled, and update the rules above.
 
-- **Read errors from one point to the end of the drive.** If everything above some point can't be *read* (errors, not
-  silently lost data), both tests say "Not genuine", which goes against V1 and V4. A full test that stopped early says
-  "Faulty" for the same drive. Some fakes may really return errors above their real capacity, so "Faulty, possibly fake"
-  could fit better than plain "Faulty".
+None at the moment.
