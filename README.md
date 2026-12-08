@@ -507,7 +507,8 @@ removed. Errors from deleting files on the drive don't include the file's name.
   afterwards). With 1.2.0, a fake 32 GB card with 4.25 GB of real memory: the full test stopped early and
   gave the right capacity in about 15 minutes instead of 75, also run straight after another test, with
   files on the card (all intact afterwards) and from the built exe; the quick test took about 90 s.
-  The same full test passed the genuine 16 GB card in 7 minutes, filling it completely. Fakes
+  With 1.2.1, the built exe passed the genuine 16 GB card in both tests: the full test filled it completely in
+  7 minutes, and the card was bit-for-bit identical after the quick test. Fakes
   that keep only the newest data have been checked in simulation only. The "could not run" report was produced for real when security software blocked the
   quick test; the HTML fallback and the other error cases have been checked in simulation only.
 

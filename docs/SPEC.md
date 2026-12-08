@@ -177,7 +177,7 @@ can't show how Windows or a real controller behaves: D5, D10 and D15 were all fo
 | Tested for real | Result |
 |---|---|
 | Fake 32 GB card, 4.25 GB real, discarding (1.2.0) | Both tests: not genuine, right capacity. Full test also straight after another, with files on the card, and from the built exe |
-| Genuine 16 GB card, empty (the 1.2.0 full test, run from Python) | Passed in 7 minutes: filled completely, nothing lost in 8 checks along the way, no errors |
+| Genuine 16 GB card, empty (1.2.1, from the built exe) | Full test: passed in 7 minutes, filled completely, no errors. Quick test: passed in under a minute, and the whole card was bit-for-bit identical afterwards |
 | Genuine 16 GB card (before 1.2.0) | Both tests passed. After the quick test the whole card was bit-for-bit identical |
 | Failed 8 GB card, silently read-only (before 1.2.0) | Full test: detected |
 | Security software blocking the quick test | Stopped with nothing changed, and the report said why |
