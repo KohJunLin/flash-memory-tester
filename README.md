@@ -39,7 +39,7 @@ or lower-quality memory, and those can pass. See [What a pass doesn't tell you](
   <em>A full test of a fake 32 GB card under way: green sections store data, red ones lose it.</em>
 </p>
 
-Version 1.2.1.
+Version 1.2.2.
 
 ---
 
