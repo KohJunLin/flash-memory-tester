@@ -1958,6 +1958,11 @@ def third_review_suite(base, L):
              first_bad_offset=0, aliased_sectors=5_000_000, alias_period=5 * 10**9, alias_distances=[[8 * 10**9, 9], [5 * 10**9, 3]])
     check("wrap-around fake with files between the places: still not genuine", report.analyse(w, None)["kind"] == "fake",
           report.analyse(w, None)["label"])
+    aw = report.analyse(dict(ok_, planned_bytes=29 * 10**9, tested_bytes=29 * 10**9, existing_bytes=3 * 10**9,
+                             bad_bytes=21 * 10**9, first_bad_offset=0, aliased_sectors=5_000_000, alias_period=5 * 10**9,
+                             alias_distances=[[8 * 10**9, 9], [5 * 10**9, 3]]), None)
+    check("wrap-around accepted because of existing files: failed area is what was measured, not more",
+          aw["failed"] == 21 * 10**9 and aw["usable"] == 11 * 10**9, (aw["failed"], aw["usable"]))
     w = dict(ok_, planned_bytes=16 * 10**9, tested_bytes=16 * 10**9, existing_bytes=15 * 10**9, bad_bytes=4 * 10**6,
              first_bad_offset=10**9, aliased_sectors=1000, alias_period=10**9, alias_distances=[[10**9, 1000]])
     check("one misplaced piece on a half-full drive: still only a fault", report.analyse(w, None)["kind"] == "faulty",

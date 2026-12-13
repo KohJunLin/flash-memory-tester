@@ -422,8 +422,8 @@ def _force_remove(func, path):
     """Delete a file or empty folder, also if it is marked read-only."""
     if not _is_link(path):
         try:
-            os.chmod(path, 0o666, follow_symlinks=False)
-        except (OSError, NotImplementedError):
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)     # no follow_symlinks: not supported on Windows before Python 3.13; links are excluded above
+        except OSError:
             pass
     func(path)
 
@@ -534,15 +534,16 @@ class FullTest(_Base):
             for attempt in range(3 if self._own_dir else 0):
                 if attempt == 0:
                     self.emit("phase", name="Removing test files", total=0)
-                    now = winio.get_drive_info(self.drive.letter)
-                    if now is None:
-                        res.notes.append(f"The drive may still have a folder named {TEST_DIR}, which takes up space. You "
-                                         "can delete it.")
-                        break
-                    if not self.drive.same_card(now):
-                        res.notes.append(f"Another drive is now in {self.drive.letter}:, so nothing on it was changed. "
-                                         f"The tested drive may still have a folder named {TEST_DIR}. You can delete it.")
-                        break
+                # Every try, not only the first: the card can be swapped during the pause between tries.
+                now = winio.get_drive_info(self.drive.letter)
+                if now is None:
+                    res.notes.append(f"The drive may still have a folder named {TEST_DIR}, which takes up space. You "
+                                     "can delete it.")
+                    break
+                if not self.drive.same_card(now):
+                    res.notes.append(f"Another drive is now in {self.drive.letter}:, so nothing on it was changed. "
+                                     f"The tested drive may still have a folder named {TEST_DIR}. You can delete it.")
+                    break
                 try:
                     _remove_any(self.dir)
                     break

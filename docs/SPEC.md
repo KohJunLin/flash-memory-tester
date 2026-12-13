@@ -158,6 +158,8 @@ README's verdict table and in that function.
 - **V10. One glitch never condemns a drive**, in any phase of either test. A wrong or failed read must show twice
   (`REREAD_MAX`). An error when writing, or when creating or opening a test file, must show three times, also "write-protected".
   If it doesn't, the report mentions it; four or more such cases (`SHAKY`) without a lasting problem give no clear result.
+  One exception, in the quick test: once four spots have had write errors that didn't go away, later spots are written
+  once, not three times, because the drive is faulty anyway.
 - **V11. Data that changes isn't a reported error.** Spots that read differently each time (`unsteady`) count as bad, but
   never as errors the drive reported (V4) and never as proof that it isn't saving.
 
@@ -245,10 +247,18 @@ These are accepted, not bugs. The full list is in the README under *Known limita
   damaged: the restore keeps new data, but old and new pieces may not belong together.
 - Card readers often give every card the same serial, so a swapped card of the same size, format and label can't always
   be noticed.
+- A quick test of an unusual fake that repeats the data of its last read can say that a spot's original data was not
+  put back although it was. The saved copy is then kept, so nothing is lost, but the report can call the drive worse
+  than it is. (Found in the third review; not fixed, because a fix would have to tell this fake from a drive that
+  really fails to store the data.)
 - The exe isn't code-signed, so Windows and antivirus programs may warn about it.
 
 ## 9. Open questions
 
 For the maintainer to decide. Remove an entry once it is settled, and update the rules above.
 
-None at the moment.
+- **A drive that returns garbage for every spot, then recovers.** If after a quick test no spot holds the test's data
+  and most hold something else, the restore refuses to write (the "is this still the drive that was tested?" check) and
+  records nothing about what the spots hold, so the saved data can never be put back later, even once the drive works
+  again. Recording what each spot holds would allow a later retry, but would also allow writing over a swapped card whose
+  content doesn't change. Which risk is worse? (Found by two reviewers in the 1.2.2 review; not changed.)
