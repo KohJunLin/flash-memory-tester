@@ -84,6 +84,13 @@ def early(kind):
                 check_spots=90, check_lost=30, stopped_early=True, displaced=kind == "newest")
 
 
+def early_loose():
+    """The "2 TB" stick seen with 1.2.2: about 3.7 GB held of 5.4 GB written, older data lost in no strict order."""
+    r = early("newest")
+    return dict(r, tested_bytes=5_370_000_000, bad_bytes=1_710_000_000, first_bad_offset=0,
+                garbage_sectors=1_710_000_000 // 4096, displaced=False, check_spots=60, check_lost=20)
+
+
 def full_wrap():
     """A 32 GB fake with 4 GiB of real memory that wraps around: only the last 4 GiB written survive."""
     period = 4 * 2**30
@@ -224,6 +231,7 @@ if __name__ == "__main__":
                                 ("newestonly", full_newest_only(), "NoName Ultra", 32),
                                 ("early", early("discard"), "NoName 2TB", 2000),
                                 ("earlynewest", early("newest"), "NoName 2TB newest", 2000),
+                                ("earlyloose", early_loose(), "NoName 2TB loose", 2000),
                                 ("wrap", full_wrap(), "NoName Ultra", 32),
                                 ("partial", partial_pass(), "Raspberry Pi card", 32),
                                 ("disconnected", disconnected(), "SanDisk Ultra", 32),

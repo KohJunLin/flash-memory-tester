@@ -44,6 +44,12 @@ def pct(part, whole) -> str:
     return f"{v:.1f}%"
 
 
+def rough_share(part, whole) -> str:
+    """A rough percentage for prose. Never "about 0%": a "2 TB" fake with 4 GB of memory stores 0.2%."""
+    v = part / whole * 100 if whole else 0
+    return "less than 1%" if v < 1 else f"only about {v:.0f}%"
+
+
 def mbps(n):
     return f"{n / 1e6:.1f} MB/s" if n else "n/a"
 
@@ -456,6 +462,11 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         elif a["short"]:
             summ = ("The test ended before all the free space was filled, so this covers only part of the drive (see "
                     "<i>What was found</i>). Data stored on this drive may be corrupted.")
+        elif a["early"]:
+            summ = ("The test stopped early because much of the data written could not be read back correctly. Most "
+                    "capacity fakes store everything up to their real size and lose everything after it. This drive "
+                    "didn’t, so this points to failing or poor-quality memory. Data stored on this drive may be "
+                    "corrupted.")
         else:
             summ = ("The errors are not in one block at the end of the drive, as they are on most capacity fakes. "
                     "This points to failing or poor-quality memory. Data stored on this drive may be corrupted.")
@@ -595,7 +606,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     legend = []
     if "g" in used: legend.append('<span><span class="sw c-g"></span>Stored and read back correctly</span>')
     if "b" in used: legend.append('<span><span class="sw c-b"></span>Data lost or wrong</span>')
-    if "p" in used: legend.append('<span><span class="sw c-p"></span>Some errors</span>')
+    if "p" in used: legend.append('<span><span class="sw c-p"></span>Some data lost or wrong</span>')
     if "u" in used: legend.append('<span><span class="sw c-u"></span>Not tested</span>')
     marker = ""
     axis_h = ""
@@ -712,9 +723,14 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                  ("only in the last few percent of the drive" if quick else
                   "only at the end of what was tested, in a few percent of the drive") if a.get("end_only") else
                  "almost all of it from one point in the free space onwards" if a["few_tested"] else
-                 f"almost all of them from about {gb(a['errors_from'], 1)} onwards" if a["errors_from"] is not None else
+                 f"almost all from about {gb(a['errors_from'], 1)} onwards" if a["errors_from"] is not None else
+                 # after an early stop, most of the drive wasn't tested, so nothing is known about its end
+                 "" if a["early"] else
                  "not in one block at the end of the drive")
-        f.append(f"<b>Errors were found in {'%d of %d spots' % (r['bad_samples'], n) if quick else size(r['bad_bytes']) + ' of data'}</b>, {where}.")
+        lost = (f"{r['bad_samples']} of {n} spots" if quick else
+                f"{size(r['bad_bytes'])} of the {gb(tested)} written before the test stopped" if not where else
+                f"{size(r['bad_bytes'])} of the test data")
+        f.append(f"<b>Data was lost or wrong in {lost}</b>{', ' + where if where else ''}.")
     if r["write_errors"] or r["read_errors"]:
         f.append(f"<b>The drive reported {r['write_errors']} write error(s) and {r['read_errors']} read error(s).</b>")
     elif kind in ("fake", "faulty", "not_saving"):
@@ -773,7 +789,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
   opened, and the drive’s record of its files can be damaged, putting earlier files at risk too.""")
         means = f"""
   <p>The drive is not what it claims to be: a genuine drive stores data across its full reported capacity, and
-  this one stores only about {a['usable'] / reported * 100 if reported else 0:.0f}% of it.</p>
+  this one stores {rough_share(a['usable'], reported)} of it.</p>
   <ul>
     {'<li><b>A suspiciously round size.</b> The drive reports exactly ' + f"{reported:,}" + f' bytes ({reported // 2**20:,} MiB), a round figure typical of tampered drives. Genuine drives usually report slightly less than their label.</li>' if a['round_size'] else ''}
     {'' if a['displaced'] else f"<li><b>Real storage of about {about}.</b> Counterfeits are made from smaller, cheaper memory than the label says.</li>"}
@@ -807,7 +823,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
             signs += (f"<li><b>Almost everything from about {gb(a['errors_from'], 1)} onwards failed.</b> Fakes fail like "
                       "this above their real size. But they usually do it silently, and this drive reported errors, as "
                       "failing drives do.</li>")
-        if a["odd_size"]:
+        if a["odd_size"] or (not quick and suspicious_size(reported)):
             signs += (f"<li><b>A suspiciously round size.</b> The drive reports exactly {reported:,} bytes "
                       f"({reported // 2**20:,} MiB), a round figure typical of tampered drives. Genuine drives usually "
                       "report slightly less than their label.</li>")

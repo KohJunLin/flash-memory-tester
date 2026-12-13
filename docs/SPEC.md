@@ -160,6 +160,11 @@ README's verdict table and in that function.
   If it doesn't, the report mentions it; four or more such cases (`SHAKY`) without a lasting problem give no clear result.
 - **V11. Data that changes isn't a reported error.** Spots that read differently each time (`unsteady`) count as bad, but
   never as errors the drive reported (V4) and never as proof that it isn't saving.
+- **V12. Say what was measured, and no more.** Findings call silent loss "data lost or wrong", not "errors", which the
+  drive reports (V4, V11). After an early stop they say where the loss was found (in the data written), not where it lies
+  on the drive, because most of the drive wasn't tested. "Not genuine" gives the share of the reported size as "less than
+  1%" rather than "about 0%". A suspiciously round size is listed among the signs in a full test's "possibly fake" verdict
+  too, but it never decides a verdict (V1).
 
 ## 5. Decisions and why
 
