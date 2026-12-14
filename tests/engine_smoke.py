@@ -411,7 +411,7 @@ def full_suite(base):
     page = report.build_html(refused_r, "Sim", 8)
     check("quick test, every write refused with an error: still 'not saving', and the report says it was refused",
           a_ref["kind"] == "not_saving" and a_ref["refused"] and "Every write was refused" in page
-          and "refused every write" in page and "shows it as saved" not in page, a_ref["label"])
+          and "reported a write error every time" in page and "shows it as saved" not in page, a_ref["label"])
     mixed_r = dict(refused_r, writes_refused=False, write_errors=3, read_errors=97)   # not every write refused
     check("...not when only some writes were refused", not report.analyse(mixed_r, None)["refused"]
           and "Every write was refused" not in report.build_html(mixed_r, "Sim", 8))
