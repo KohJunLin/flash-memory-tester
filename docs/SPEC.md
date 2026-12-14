@@ -128,7 +128,7 @@ README's verdict table and in that function.
 | Not genuine (fake capacity) | Evidence of *missing* memory: a working part then (almost) all silently lost, wrap-around, or old data seen disappearing |
 | Faulty | Errors that don't fit a fake, or the drive stopped accepting data (`write_stop`) |
 | Faulty, possibly fake | Faulty, and one of: a suspicious size (quick test), at least 25% silently lost, the pattern of a fake but mostly with reported errors (`errors_from`), or that pattern in the little free space of a nearly full drive (`few_tested`) |
-| Faulty (not saving data) | Nothing written was kept, not even at the start of the free space (`at_start`) |
+| Faulty (not saving data) | Nothing written was kept, not even at the start of the free space (`at_start`). If the quick test's drive reported a write error at every spot (`refused`), the report says it refused the writes and doesn't call the loss silent (V4, V8) |
 | Test incomplete | Cancelled, disconnected or failed part-way; covers only what was checked |
 | Test could not run | Stopped before anything was checked |
 

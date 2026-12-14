@@ -401,6 +401,23 @@ def full_suite(base):
     check("read-only card: probe file removed", left == ["photo.jpg"], left)
     report.build_html(r.to_dict(), "Sim", 8)
 
+    # quick test, the drive refused every write with an error: say so, don't call it silent (V4, V8)
+    sz = 31_914_983_424
+    refused_r = dict(engine.TestResult(mode="quick", drive={}).to_dict(),
+                     drive=dict(letter="Z", total=sz, disk_size=sz, partition_length=sz), completed=True,
+                     samples=100, sample_size=65536, checked_samples=100, bad_samples=100, error_samples=100,
+                     write_errors=100, tested_bytes=100 * 65536, bad_bytes=100 * 65536, cells=["bad"] * 100)
+    a_ref = report.analyse(refused_r, None)
+    page = report.build_html(refused_r, "Sim", 8)
+    check("quick test, every write refused with an error: still 'not saving', and the report says it was refused",
+          a_ref["kind"] == "not_saving" and a_ref["refused"] and "Every write was refused" in page
+          and "refused every write" in page and "shows it as saved" not in page, a_ref["label"])
+    silent_r = dict(refused_r, error_samples=0, write_errors=0)
+    page = report.build_html(silent_r, "Sim", 8)
+    check("...but nothing kept without any error keeps the old wording",
+          not report.analyse(silent_r, None)["refused"] and "shows it as saved" in page
+          and "Every write was refused" not in page)
+
     r, a, _ = run_full(os.path.join(base, "f-discard-existing"), "discard", existing=100 * MiB, capacity=192 * MiB)
     check("fake with existing files: still fake", a["kind"] == "fake" and not r.writes_ignored, a["kind"])
     check("fake with existing files: capacity includes them (292 MiB)", a.get("usable") == 292 * MiB, a.get("usable"))
