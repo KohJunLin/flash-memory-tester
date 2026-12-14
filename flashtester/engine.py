@@ -1434,8 +1434,9 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
             # or this one was reformatted or used since. Unreadable spots don't change that.
             return False, (f"The drive in {letter}: doesn't hold this test's data any more, so nothing was "
                            "changed. It may be a different drive, or the drive was reformatted or used since, or is "
-                           "faulty. The app can't put the saved data back by itself in this case, because it can't be sure "
-                           "this is the drive it was taken from. The saved data is kept in the folder "
+                           "faulty. If this is the drive that was tested, the app can't put the saved data back by itself, because "
+                           "the drive no longer holds anything it can recognise; if you swapped drives, insert the "
+                           "original drive and try again. The saved data is kept in the folder "
                            "%LOCALAPPDATA%\\FlashMemoryTester (files starting with quick-backup-); copy that folder if "
                            "you want to keep it. Once you don't need it, choose No next time to delete it.")
         if not todo and not unknown:
@@ -1883,8 +1884,8 @@ class QuickTest(_Base):
                 if self._left:
                     _note_left(json_path, self._left)
                 res.notes.insert(0, "Some of the drive's original data could not be put back. It is saved on "
-                                    "this PC, and the app offers to put it back (also the next time it starts). "
-                                    "Don't use the drive until then.")
+                                    "this PC, and the app offers to put it back (also the next time it starts) "
+                                    "when the drive that was tested is in. Don't use the drive until then.")
             res.unreadable_samples = len(unreadable - unsteady)
             res.unsteady_samples = len(unsteady)
             if res.cells:                          # after restoring, which can find more faulty spots
@@ -2107,9 +2108,9 @@ class QuickTest(_Base):
         else:
             if foreign and same < max(2, foreign):
                 res.notes.append("The drive held neither the test's data nor its original data, so nothing was written to "
-                                 "it. It may have been swapped, or stopped working properly. The saved original data is kept, "
-                                 "but the app can't put it back by itself in this case, because it can't be sure this is the "
-                                 "drive it was taken from.")
+                                 "it. It may have been swapped, or stopped working properly. The saved original data is kept. If this "
+                                 "is the drive that was tested, the app can't put it back by itself, because the drive no "
+                                 "longer holds anything it can recognise; if you swapped drives, insert the original one.")
                 return False
         # Highest spots first: on a wrap-around fake they land on lower ones, which are then fixed last.
         locked = broke = False

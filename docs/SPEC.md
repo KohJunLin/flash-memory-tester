@@ -188,7 +188,7 @@ These look like things to simplify. Each is there for a reason, often because so
 | D17 | The exe bundles only the icon; build tools are pinned by hash | Smaller download, repeatable build |
 | D18 | The app deletes folders itself instead of with `shutil.rmtree` (`_remove_any`) | `rmtree` joins names from the drive without checking them. A name with a drive letter in it points at the PC |
 | D19 | Windows errors 5, 32 and 33 never count as drive errors in the full test (`NOT_THE_DRIVE`). A test file in use is waited for (`BUSY_*`) | A virus scanner that had a test file open made a good drive "Faulty" |
-| D20 | A write error must show three times, with a pause in between | One glitch must not condemn a drive (V10) |
+| D20 | A write error must show three times, with a pause in between (the quick test writes once after four lasting write errors; see V10) | One glitch must not condemn a drive (V10) |
 | D21 | The quick test saves all spots, then reads them all again | A drive that misreads silently would get wrong data back as its "original". A read straight after another could come from the card reader's own memory, so another spot is read in between. For the same reason, restored spots are all read again at the end |
 | D22 | Wrap-around in the quick test is checked for every smaller size that fits (`_smallest_period`) | The distance found can be several times the real capacity |
 | D23 | A later restore reads at most 8 unreadable spots block by block each time (`SLOW_SPOTS`) | Each failed read can take many seconds. The saved data of the rest is kept for another try |
@@ -259,8 +259,9 @@ For the maintainer to decide. Remove an entry once it is settled, and update the
 
 - **A drive that returns garbage for every spot, then recovers.** If after a quick test no spot holds the test's data
   and most hold something else, the restore refuses to write (the "is this still the drive that was tested?" check) and
-  records nothing about what the spots hold, so the saved data can never be put back later, even once the drive works
-  again. Recording what each spot holds would allow a later retry, but would also allow writing over a swapped card whose
+  records nothing about what the spots hold, so the saved data can't be put back later even if the drive works again, provided
+  the spots really hold garbage (if they only read as garbage and then read normally again, the restore works). Recording what each spot holds would allow a later retry, but would also allow writing over a swapped card whose
   content doesn't change. Which risk is worse?
-  Decided for now: only the messages say plainly that the app can't put the saved data back by itself and where the
-  saved file is. The rule itself is unchanged; a change to it needs a test on a real card. (Found by two reviewers in the 1.2.2 review; not changed.)
+  Decided for now: only the messages change. They say that the app can't put the saved data back by itself if this is the
+  drive that was tested, and that the original drive should be inserted if the drives were swapped. The restore message
+  (not the end-of-test note) also gives the folder of the saved file. The rule itself is unchanged; a change to it needs a test on a real card. (Found by two reviewers in the 1.2.2 review; not changed.)
