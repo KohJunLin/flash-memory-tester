@@ -406,16 +406,16 @@ def full_suite(base):
     refused_r = dict(engine.TestResult(mode="quick", drive={}).to_dict(),
                      drive=dict(letter="Z", total=sz, disk_size=sz, partition_length=sz), completed=True,
                      samples=100, sample_size=65536, checked_samples=100, bad_samples=100, error_samples=100,
-                     write_errors=100, tested_bytes=100 * 65536, bad_bytes=100 * 65536, cells=["bad"] * 100)
+                     write_errors=100, writes_refused=True, tested_bytes=100 * 65536, bad_bytes=100 * 65536, cells=["bad"] * 100)
     a_ref = report.analyse(refused_r, None)
     page = report.build_html(refused_r, "Sim", 8)
     check("quick test, every write refused with an error: still 'not saving', and the report says it was refused",
           a_ref["kind"] == "not_saving" and a_ref["refused"] and "Every write was refused" in page
           and "refused every write" in page and "shows it as saved" not in page, a_ref["label"])
-    mixed_r = dict(refused_r, write_errors=3, read_errors=97)      # not every spot had a write error
-    check("...not when some of the errors were read errors", not report.analyse(mixed_r, None)["refused"]
+    mixed_r = dict(refused_r, writes_refused=False, write_errors=3, read_errors=97)   # not every write refused
+    check("...not when only some writes were refused", not report.analyse(mixed_r, None)["refused"]
           and "Every write was refused" not in report.build_html(mixed_r, "Sim", 8))
-    silent_r = dict(refused_r, error_samples=0, write_errors=0)
+    silent_r = dict(refused_r, error_samples=0, write_errors=0, writes_refused=False)
     page = report.build_html(silent_r, "Sim", 8)
     check("...but nothing kept without any error keeps the old wording",
           not report.analyse(silent_r, None)["refused"] and "shows it as saved" in page
@@ -1380,6 +1380,33 @@ def review_quick_suite(base, L):
     mixed = dict(r.to_dict(), error_samples=100, read_errors=50, write_errors=50, bad_samples=156,
                  cells=["good"] * 100 + ["bad"] * 156)
     check("...also when neither kind is the majority", report.analyse(mixed, None)["kind"] == "faulty")
+
+    # every test write refused with an error (also with an unreadable spot): the report says so
+    for label, unreadable in (("", ()), (", one spot unreadable", [(L // 2, L // 2 + 40 * MiB)])):
+        dev = SimVolume(L, unreadable=unreadable)
+        ww2 = dev.write
+
+        def refuse(buf, pos, k, ww2=ww2):
+            if k == size:
+                raise WinIOError(1117, "simulated")
+            ww2(buf, pos, k)
+        dev.write = refuse
+        r, a, _ = run_quick(base, dev)
+        page = report.build_html(r.to_dict(), "Sim", 8)
+        check(f"every test write refused with an error{label}: 'not saving', and the report says it was refused",
+              a["kind"] == "not_saving" and r.writes_refused and a["refused"] and "Every write was refused" in page
+              and "shows it as saved" not in page, f"{a['kind']} {r.writes_refused}")
+    dev = SimVolume(L)
+    ww2 = dev.write
+
+    def refuse_half(buf, pos, k):
+        if k == size and pos > L // 2:
+            raise WinIOError(1117, "simulated")
+        ww2(buf, pos, k)
+    dev.write = refuse_half
+    r, a, _ = run_quick(base, dev)
+    check("only the upper half of the writes refused: not 'every write refused'",
+          not r.writes_refused and not a["refused"], f"{a['kind']} {r.writes_refused}")
 
     # locking: the drive is dismounted only once it is locked, and never forced
     real_handle, calls = engine.Handle, []

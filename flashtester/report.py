@@ -146,9 +146,7 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
     a["not_saving"] = (nothing_kept or r.get("writes_ignored", False)) and not a["wrap"] and not a["displaced"]
     # Quick test where the drive itself refused every write with an error: it says so, unlike a drive that
     # accepts writes and keeps nothing, so the report must not describe silent loss (V4, V8).
-    a["refused"] = bool(a["not_saving"] and quick and not r.get("writes_ignored")
-                        and r["write_errors"] > 0 and not r.get("read_errors") and r.get("checked_samples", 0) > 0
-                        and r.get("error_samples", 0) >= r.get("checked_samples", 0))
+    a["refused"] = bool(a["not_saving"] and quick and not r.get("writes_ignored") and r.get("writes_refused"))
     # If existing files fill a fake card's real memory, its free space fails the same way.
     a["could_be_full_fake"] = a["not_saving"] and existing > min(0.25 * (d.get("total") or 1), GB)
 
@@ -425,9 +423,9 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                     "fail. They lock themselves read-only to protect the files already on them, without telling the "
                     "computer.")
         elif a["refused"]:
-            summ = (f"The drive refused every write of the test data: it reported a write error at all "
-                    f"{r['checked_samples']} spots checked, so nothing was kept, not even at the start of the space "
-                    "tested. Failed drives often do this, for example after locking themselves read-only.")
+            summ = ("The drive reported a write error every time the test tried to write to it, and none of the test "
+                    "data was kept, not even at the start of the space tested. Failed drives often do this, for "
+                    "example after locking themselves read-only.")
         else:
             summ = ("None of the test data written to the drive was kept, not even at the start of the space tested. "
                     "A fake-capacity drive normally stores its first few gigabytes correctly, so this points to a drive "
@@ -684,8 +682,8 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         if quick:
             f.append(f"<b>None of the {checked} spots kept the test data.</b>")
             if a["refused"]:
-                f.append("<b>Every write was refused.</b> The drive reported a write error at every spot, so the "
-                         "test data was not saved there.")
+                f.append("<b>Every write was refused.</b> The drive reported a write error each time the test wrote "
+                         "to it.")
             if ignored:
                 f.append("<b>Same content before and after.</b> At every spot, after test data was written over it, the "
                          "drive still returned exactly the data that was there before the test.")
@@ -818,11 +816,13 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
         saved_note = ("cannot be saved: the drive refuses writes, so the camera, phone or computer is likely to show "
                       "an error" if a["refused"] else
                       "is lost, even though the camera, phone or computer shows it as saved")
+        undo_note = ("Deleting files or formatting the drive will most likely fail with an error too."
+                     if a["refused"] else
+                     "Deleting files or formatting the drive appears to work, but changes nothing: the files are back "
+                     "the next time the drive is inserted.")
         means = f"""
   <p>The drive has most likely reached the end of its life or developed a fault. Many cards and USB drives respond to this by
-  becoming permanently read-only: files already on the drive can still be read, but nothing new is saved. Deleting
-  files or formatting the drive appears to work, but changes nothing: the files are back the next time the drive is
-  inserted.</p>
+  becoming permanently read-only: files already on the drive can still be read, but nothing new is saved. {undo_note}</p>
   <div class="callout"><b>The practical risk:</b> anything saved to this drive, such as new photos, videos or files,
   {saved_note}. The files already on it can usually still
   be copied off.</div>"""
