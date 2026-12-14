@@ -127,7 +127,7 @@ README's verdict table and in that function.
 | Passed, but possibly fake | Quick test passed, but the size is suspicious (`suspicious_size`) |
 | Not genuine (fake capacity) | Evidence of *missing* memory: a working part then (almost) all silently lost, wrap-around, or old data seen disappearing |
 | Faulty | Errors that don't fit a fake, or the drive stopped accepting data (`write_stop`) |
-| Faulty, possibly fake | Faulty, and one of: a suspicious size (quick test), at least 25% silently lost, the pattern of a fake but mostly with reported errors (`errors_from`), or that pattern in the little free space of a nearly full drive (`few_tested`) |
+| Faulty, possibly fake | Faulty, and one of: a suspicious size (quick test), at least 25% silently lost (spots with a reported error or unsteady data don't count, V4/V11), the pattern of a fake but mostly with reported errors (`errors_from`), or that pattern in the little free space of a nearly full drive (`few_tested`) |
 | Faulty (not saving data) | Nothing written was kept, not even at the start of the free space (`at_start`) |
 | Test incomplete | Cancelled, disconnected or failed part-way; covers only what was checked |
 | Test could not run | Stopped before anything was checked |
