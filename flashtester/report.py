@@ -685,7 +685,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
             f.append(f"<b>None of the {checked} spots kept the test data.</b>")
             if a["refused"]:
                 f.append("<b>Every write was refused.</b> The drive reported a write error at every spot, so the "
-                         "test data was never stored there.")
+                         "test data was not saved there.")
             if ignored:
                 f.append("<b>Same content before and after.</b> At every spot, after test data was written over it, the "
                          "drive still returned exactly the data that was there before the test.")
