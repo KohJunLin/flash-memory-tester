@@ -99,7 +99,7 @@ checked:
 | Grey | Not yet tested |
 | Light blue | Written: test data written, not yet checked |
 | Green | Works |
-| Orange | Some errors |
+| Orange | Some data lost or wrong |
 | Red | Fails |
 
 When the test ends, the result appears at the bottom of the window and the report opens.

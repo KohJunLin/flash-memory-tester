@@ -133,15 +133,20 @@ def run_full(folder, behaviour, cancel_at=None, existing=0, wipe=False, swap=Fal
 
 
 def run_early(base, behaviour, capacity=0, total=8 * GiB, existing=0, cancel_at=None, zone=None, cursor=0,
-              in_use=False, glitch=0, files_beyond=False):
+              in_use=False, glitch=0, files_beyond=False, disk_size=None):
     """Full test on a large simulated drive. Only remembers which data each 4 MB piece holds, not the data.
     behaviour: healthy | discard | newest | wrap | zone (a bad patch) | dead (nothing can be read back)
-    | dying (fine until 2 GiB is written, then nothing is readable).
+    | dying (fine until 2 GiB is written, then nothing is readable)
+    | leaky (keeps the first part, then drops most of what follows but keeps about one piece in eight, scattered, as a real "2 TB" stick
+    did: the first 3.42 GB intact, then 88% of the next 1.95 GB lost, with no errors).
+    disk_size: the size the drive reports, if not just above total.
     cursor: Windows carries on writing from here, unless the drive can be taken offline first (in_use: it can't)."""
     folder = os.path.join(base, "early")
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder)
     sim = make_sim_drive(folder, total, existing)
+    if disk_size:
+        sim = dataclasses.replace(sim, disk_size=disk_size)
     engine.winio.get_drive_info = lambda letter: sim
     engine.winio.is_testable_removable = lambda letter: True
     engine.winio.device_present = lambda letter: True
@@ -172,6 +177,8 @@ def run_early(base, behaviour, capacity=0, total=8 * GiB, existing=0, cancel_at=
                 probe[x] = bytes(buf.view[:n])
                 return
             top["v"] = max(top["v"], x + n)
+            if behaviour == "leaky" and place(x) >= capacity and (x // C * 2654435761 >> 9) % 8:
+                return
             if behaviour == "discard" and place(x) >= capacity or behaviour == "zone" and zone[0] <= x < zone[1]:
                 return
             key = x % capacity if behaviour == "wrap" else x
@@ -262,6 +269,27 @@ def early_suite(base):
     r, a, html, wrote = run_early(base, "newest", capacity=100 * MiB)
     check("fake keeping only the newest 100 MB: found early, never a pass", a["kind"] in ("fake", "faulty") and
           (a["kind"] == "fake" or a["maybe_fake"]) and r.stopped_early and wrote <= G, f"{a['label']} {wrote / G:.2f}")
+
+    # The real "2 TB" stick (2,000,000 MiB) seen with 1.2.2: 5.37 GB written, the first 3.42 GB intact, then 88% of
+    # the next 1.95 GB silently lost, stopped early. 88% is just under the 90% a "not genuine" verdict needs, so it
+    # was "Faulty, possibly fake" (right under V1), but the report must not talk about the drive's end.
+    big = 2_097_152_000_000
+    cap = int(3.42e9) // engine.FULL_CHUNK * engine.FULL_CHUNK
+    r, a, html, wrote = run_early(base, "leaky", capacity=cap, total=big - 16 * MiB, disk_size=big)
+    tail = r.tested_bytes - (r.first_bad_offset or 0)
+    check("'2 TB' stick keeping 1 piece in 8 past 3.4 GB: first loss at 3.4 GB, between 80% and 90% of the rest lost",
+          abs((r.first_bad_offset or 0) - cap) <= 4 * MiB and 0.8 < r.bad_bytes / tail < 0.9,
+          f"{r.first_bad_offset} {r.bad_bytes / tail if tail else 0:.3f}")
+    check("...stops early, 'faulty, possibly fake', not 'not genuine'",
+          a["label"] == "Faulty, possibly fake" and r.stopped_early and not a["displaced"] and a["big_loss"]
+          and wrote < 8 * G, f"{a['label']} displaced={a['displaced']} {wrote / G:.2f}")
+    check("...says the data was lost or wrong, in what was written before the stop",
+          "Data was lost or wrong in" in html and "written before the test stopped" in html
+          and "Errors were found" not in html, html.count("lost or wrong"))
+    check("...doesn't talk about the end of a drive it didn't reach", "end of the drive" not in html)
+    check("...the map legend doesn't say 'errors' for silent loss",
+          "Some errors" not in html and ("Some data lost or wrong" in html or 'c-p' not in html))
+    check("...mentions the suspiciously round size, as a quick test would", "2,000,000 MiB" in html)
 
     r, a, html, wrote = run_early(base, "wrap", capacity=G)
     check("wrap-around fake: found early, capacity exact", a["kind"] == "fake" and a["wrap"] and a["usable"] == G and
@@ -960,6 +988,8 @@ def audit_fix_suite(base, L):
     page = report.build_html(dict(base_r, cells=["good"] * 251 + ["bad"] * 5, bad_samples=5), "Sim", 32)
     check("failures only at the very end: report says so", "only in the last few percent" in page and
           "not in one block at the end" not in page)
+    check("silent loss at the end: the verdict box says 'data lost or wrong', not 'errors' (V12)",
+          "The data lost or wrong is only at the end" in page and "The errors are" not in page)
     check("access denied: only Windows error 5 counts",
           engine._access_denied(WinIOError(5, "x")) and not engine._access_denied(WinIOError(13, "x"))
           and not engine._access_denied(OSError(13, "x")) and engine._access_denied(OSError(13, "x", None, 5)))
@@ -2102,9 +2132,20 @@ def report_suite():
     few = dict(base, drive=whole, bad_bytes=MiB, first_bad_offset=5 * MiB, garbage_sectors=256)
     check("a few scattered errors: plain 'faulty'", report.analyse(few, None)["label"] == "Faulty")
     check("unreadable card isn't called possibly fake", report.analyse(unreadable, None)["label"] == "Faulty")
+    dead_early = dict(unreadable, stopped_early=True, planned_bytes=30 * GiB, cells=["bad"] * 2 + ["untested"] * 126)
+    page = report.build_html(dead_early)
+    check("nothing readable, stopped early: plain 'faulty', says nothing about the drive's end",
+          report.analyse(dead_early, None)["label"] == "Faulty" and "end of the drive" not in page
+          and "test stopped early because" in page)
     big = dict(whole, total=2_096_639_016_960, disk_size=2_097_152_000_000, partition_length=2_097_135_222_784)
     full_fake = dict(base, drive=big, existing_bytes=100 * 10**9, bad_bytes=GiB, good_bytes=0, first_bad_offset=0,
                      garbage_sectors=GiB // 4096, cells=["bad"] + ["untested"] * 127, stopped_early=True)
+    tiny = dict(base, drive=big, tested_bytes=6 * GiB, planned_bytes=2_000 * GiB, bad_bytes=2 * GiB,
+                first_bad_offset=4 * GiB, garbage_sectors=2 * GiB // 4096, stopped_early=True,
+                cells=["good", "bad"] + ["untested"] * 126)
+    a, page = report.analyse(tiny, None), report.build_html(tiny)
+    check("'2 TB' fake with 4 GB of memory: 'less than 1%', never 'about 0%'", a["kind"] == "fake" and
+          "stores less than 1% of it" in page and "about 0%" not in page, a["label"])
     a = report.analyse(full_fake, None)
     check("large fake already full of files: 'not saving', says it could be a fake", a["kind"] == "not_saving" and
           "could also be a fake" in report.build_html(full_fake), a["label"])
