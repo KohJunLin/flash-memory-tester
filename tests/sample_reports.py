@@ -84,11 +84,13 @@ def early(kind):
                 check_spots=90, check_lost=30, stopped_early=True, displaced=kind == "newest")
 
 
-def early_loose():
-    """The "2 TB" stick seen with 1.2.2: about 3.7 GB held of 5.4 GB written, older data lost in no strict order."""
-    r = early("newest")
-    return dict(r, tested_bytes=5_370_000_000, bad_bytes=1_710_000_000, first_bad_offset=0,
-                garbage_sectors=1_710_000_000 // 4096, displaced=False, check_spots=60, check_lost=20)
+def early_leaky():
+    """The real "2 TB" stick seen with 1.2.2 (its numbers): 5.37 GB written, the first 3.42 GB intact, then 88% of
+    the next 1.95 GB lost without errors, stopped early."""
+    r = early("discard")
+    return dict(r, tested_bytes=5_368_709_120, bad_bytes=1_712_816_128, first_bad_offset=3_421_601_792,
+                first_bad_place=3_421_765_632, garbage_sectors=418_104, existing_bytes=163_840, check_spots=80,
+                check_lost=26, check_written=5_368_709_120, checks=5, cells=["partial"] + ["untested"] * 127)
 
 
 def full_wrap():
@@ -231,7 +233,7 @@ if __name__ == "__main__":
                                 ("newestonly", full_newest_only(), "NoName Ultra", 32),
                                 ("early", early("discard"), "NoName 2TB", 2000),
                                 ("earlynewest", early("newest"), "NoName 2TB newest", 2000),
-                                ("earlyloose", early_loose(), "NoName 2TB loose", 2000),
+                                ("earlyleaky", early_leaky(), "NoName 2TB leaky", 2000),
                                 ("wrap", full_wrap(), "NoName Ultra", 32),
                                 ("partial", partial_pass(), "Raspberry Pi card", 32),
                                 ("disconnected", disconnected(), "SanDisk Ultra", 32),
