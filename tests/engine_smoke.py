@@ -988,6 +988,8 @@ def audit_fix_suite(base, L):
     page = report.build_html(dict(base_r, cells=["good"] * 251 + ["bad"] * 5, bad_samples=5), "Sim", 32)
     check("failures only at the very end: report says so", "only in the last few percent" in page and
           "not in one block at the end" not in page)
+    check("silent loss at the end: the verdict box says 'data lost or wrong', not 'errors' (V12)",
+          "The data lost or wrong is only at the end" in page and "The errors are" not in page)
     check("access denied: only Windows error 5 counts",
           engine._access_denied(WinIOError(5, "x")) and not engine._access_denied(WinIOError(13, "x"))
           and not engine._access_denied(OSError(13, "x")) and engine._access_denied(OSError(13, "x", None, 5)))

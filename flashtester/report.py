@@ -456,7 +456,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                       "fake that reports errors when its real memory is full could do it too, so this test can’t tell which "
                       "it is.")
         elif a.get("end_only") and not a["short"]:
-            summ = ("The errors are only at the end of what was tested, in a few percent of the drive. A capacity fake "
+            summ = ("The data lost or wrong is only at the end of what was tested, in a few percent of the drive. A capacity fake "
                     "loses a much larger share, so this points to worn or faulty memory rather than a fake. Data stored "
                     "there may be corrupted.")
         elif a["short"]:
@@ -468,7 +468,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                     "didn’t, so this points to failing or poor-quality memory. Data stored on this drive may be "
                     "corrupted.")
         else:
-            summ = ("The errors are not in one block at the end of the drive, as they are on most capacity fakes. "
+            summ = ("The data lost or wrong is not in one block at the end of the drive, as it is on most capacity fakes. "
                     "This points to failing or poor-quality memory. Data stored on this drive may be corrupted.")
     elif kind == "incomplete" and a.get("nothing_checked") and r.get("checks"):
         head = "The test stopped before the full check."
