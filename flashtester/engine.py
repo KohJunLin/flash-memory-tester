@@ -425,8 +425,8 @@ def _force_remove(func, path):
     """Delete a file or empty folder, also if it is marked read-only."""
     if not _is_link(path):
         try:
-            os.chmod(path, 0o666, follow_symlinks=False)
-        except (OSError, NotImplementedError):
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)     # no follow_symlinks: not supported on Windows before Python 3.13; links are excluded above
+        except OSError:
             pass
     func(path)
 
@@ -537,15 +537,16 @@ class FullTest(_Base):
             for attempt in range(3 if self._own_dir else 0):
                 if attempt == 0:
                     self.emit("phase", name="Removing test files", total=0)
-                    now = winio.get_drive_info(self.drive.letter)
-                    if now is None:
-                        res.notes.append(f"The drive may still have a folder named {TEST_DIR}, which takes up space. You "
-                                         "can delete it.")
-                        break
-                    if not self.drive.same_card(now):
-                        res.notes.append(f"Another drive is now in {self.drive.letter}:, so nothing on it was changed. "
-                                         f"The tested drive may still have a folder named {TEST_DIR}. You can delete it.")
-                        break
+                # Every try, not only the first: the card can be swapped during the pause between tries.
+                now = winio.get_drive_info(self.drive.letter)
+                if now is None:
+                    res.notes.append(f"The drive may still have a folder named {TEST_DIR}, which takes up space. You "
+                                     "can delete it.")
+                    break
+                if not self.drive.same_card(now):
+                    res.notes.append(f"Another drive is now in {self.drive.letter}:, so nothing on it was changed. "
+                                     f"The tested drive may still have a folder named {TEST_DIR}. You can delete it.")
+                    break
                 try:
                     _remove_any(self.dir)
                     break
@@ -1437,7 +1438,11 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
             # or this one was reformatted or used since. Unreadable spots don't change that.
             return False, (f"The drive in {letter}: doesn't hold this test's data any more, so nothing was "
                            "changed. It may be a different drive, or the drive was reformatted or used since, or is "
-                           "faulty. The saved data is kept. Once you don't need it, choose No next time to delete it.")
+                           "faulty. If this is the drive that was tested, the app can't put the saved data back by itself, because "
+                           "the drive no longer holds anything it can recognise; if you swapped drives, insert the "
+                           "original drive and try again. The saved data is kept in the folder "
+                           "%LOCALAPPDATA%\\FlashMemoryTester (files starting with quick-backup-); copy that folder if "
+                           "you want to keep it. Once you don't need it, choose No next time to delete it.")
         if not todo and not unknown:
             nothing_needed = True
         # Blocks that can't be read are given their saved content back: what they hold can't be checked, and
@@ -1884,8 +1889,8 @@ class QuickTest(_Base):
                 if self._left:
                     _note_left(json_path, self._left)
                 res.notes.insert(0, "Some of the drive's original data could not be put back. It is saved on "
-                                    "this PC, and the app offers to put it back (also the next time it starts). "
-                                    "Don't use the drive until then.")
+                                    "this PC, and the app offers to put it back (also the next time it starts) "
+                                    "when the drive that was tested is in. Don't use the drive until then.")
             res.unreadable_samples = len(unreadable - unsteady)
             res.unsteady_samples = len(unsteady)
             if res.cells:                          # after restoring, which can find more faulty spots
@@ -2108,7 +2113,9 @@ class QuickTest(_Base):
         else:
             if foreign and same < max(2, foreign):
                 res.notes.append("The drive held neither the test's data nor its original data, so nothing was written to "
-                                 "it. It may have been swapped, or stopped working properly.")
+                                 "it. It may have been swapped, or stopped working properly. The saved original data is kept. If this "
+                                 "is the drive that was tested, the app can't put it back by itself, because the drive no "
+                                 "longer holds anything it can recognise; if you swapped drives, insert the original one.")
                 return False
         # Highest spots first: on a wrap-around fake they land on lower ones, which are then fixed last.
         locked = broke = False

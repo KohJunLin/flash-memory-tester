@@ -402,7 +402,8 @@ real capacity.
   confirmation says to copy them first.
 - A piece that reads back wrong, or not at all, is read again. If the second read is right, it counts as good and the
   report mentions it. (Once 64 pieces have failed twice, the rest are read once.) An error when writing, or when creating
-  or opening a test file, must show three times. With four or more problems that went away and no lasting one, there is
+  or opening a test file, must show three times. (In the quick test, once four spots have had write errors that didn't go away, later spots are
+  written once.) With four or more problems that went away and no lasting one, there is
   no clear result.
 - A drive that takes data and then says it is write-protected is *Faulty*: failing drives lock themselves. What was
   written is still checked.
@@ -548,6 +549,8 @@ removed. Errors from deleting files on the drive don't include the file's name.
   puts back what it wrote over. Copy files you can't replace first.
 - **Using a drive before its data is put back:** if the drive was used after an interrupted quick test, files
   saved or changed since can end up damaged.
+- **Fakes that repeat their last read:** the quick test can say that a spot's original data was not put back when it
+  was. The saved copy is kept, so nothing is lost, but the verdict can be worse than the drive deserves.
 - **Other programs:** the quick test needs the drive to itself; close other programs using the drive
   first.
 - **Capacity field** takes GB only (type `1000` for a 1 TB drive).

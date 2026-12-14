@@ -1239,6 +1239,29 @@ def review_full_suite(base):
     check("drive swapped before tidying up: the other drive's folder is left alone", engine.TEST_DIR in left and
           any("Another drive is now" in n for n in r.notes), left)
 
+    # tidying up: the card is swapped while a first try to remove the test folder is failing and waiting to be repeated
+    real_verify, real_remove = engine.FullTest._verify, engine._remove_any
+    seen = {"verified": False, "removes": 0}
+
+    def verified(self, files):
+        real_verify(self, files)
+        seen["verified"], seen["drive"] = True, self.drive
+
+    def failing_remove(path, *a, **k):
+        if seen["verified"] and os.path.basename(os.path.normpath(path)) == engine.TEST_DIR:
+            seen["removes"] += 1
+            other = dataclasses.replace(seen["drive"], volume_serial=99)
+            engine.winio.get_drive_info = lambda letter: other
+            raise OSError(32, "simulated: in use")
+        return real_remove(path, *a, **k)
+    engine.FullTest._verify, engine._remove_any = verified, failing_remove
+    try:
+        r, a, left = run_full(f, "healthy")
+    finally:
+        engine.FullTest._verify, engine._remove_any = real_verify, real_remove
+    check("drive swapped between tries at removing the test folder: nothing more is deleted", seen["removes"] == 1 and
+          any("Another drive is now" in n or "could not be removed" in n for n in r.notes), (seen["removes"], r.notes))
+
     # compressed folder (NTFS): the test files must not be compressed
     import subprocess
     comp = os.path.join(base, "compressed")
@@ -1366,6 +1389,29 @@ def review_quick_suite(base, L):
         r, a, pend = run_quick(base, dev)
         check(f"wrap-around, {real / 1e9:.1f} GB sold as {claimed / 1e9:.0f} GB: real size exact, data back",
               a["kind"] == "fake" and r.alias_period == real and not dev.damaged_sectors() and not pend, r.alias_period)
+
+    # write errors must show three times, but once four spots have failed for good a spot is written once (V10)
+    dev = SimVolume(L)
+    rr, ww = dev.read, dev.write
+    tries, checking = {}, [False]
+
+    def noting_read(buf, pos, k):
+        checking[0] = checking[0] or dev.writes_seen      # the first read after the writes: the writing is over
+        rr(buf, pos, k)
+
+    def failing_write(buf, pos, k):
+        if k == size:
+            dev.writes_seen = True
+            if pos > L // 2 and not pos // size % 2:
+                if not checking[0]:                       # only the tries of the writing phase, not the restoring
+                    tries[pos] = tries.get(pos, 0) + 1
+                raise WinIOError(1117, "simulated")
+        ww(buf, pos, k)
+    dev.writes_seen = dev.restoring = False
+    dev.read, dev.write = noting_read, failing_write
+    r, a, _ = run_quick(base, dev)
+    check("quick test: a failing write is tried three times, then once after four lasting write errors",
+          set(tries.values()) == {1, 3}, sorted(set(tries.values())))
 
     # half the failures are write errors, half read errors, all above one point
     dev = SimVolume(L)
@@ -2067,6 +2113,11 @@ def third_review_suite(base, L):
              first_bad_offset=0, aliased_sectors=5_000_000, alias_period=5 * 10**9, alias_distances=[[8 * 10**9, 9], [5 * 10**9, 3]])
     check("wrap-around fake with files between the places: still not genuine", report.analyse(w, None)["kind"] == "fake",
           report.analyse(w, None)["label"])
+    aw = report.analyse(dict(ok_, planned_bytes=29 * 10**9, tested_bytes=29 * 10**9, existing_bytes=3 * 10**9,
+                             bad_bytes=21 * 10**9, first_bad_offset=0, aliased_sectors=5_000_000, alias_period=5 * 10**9,
+                             alias_distances=[[8 * 10**9, 9], [5 * 10**9, 3]]), None)
+    check("wrap-around accepted because of existing files: failed area is what was measured, not more",
+          aw["failed"] == 21 * 10**9 and aw["usable"] == 11 * 10**9, (aw["failed"], aw["usable"]))
     w = dict(ok_, planned_bytes=16 * 10**9, tested_bytes=16 * 10**9, existing_bytes=15 * 10**9, bad_bytes=4 * 10**6,
              first_bad_offset=10**9, aliased_sectors=1000, alias_period=10**9, alias_distances=[[10**9, 1000]])
     check("one misplaced piece on a half-full drive: still only a fault", report.analyse(w, None)["kind"] == "faulty",
