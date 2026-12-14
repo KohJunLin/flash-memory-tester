@@ -13,7 +13,7 @@ import struct
 import sys
 import threading
 
-from flashtester import engine, report, winio
+from flashtester import __version__, engine, report, winio
 from flashtester.winio import WinIOError
 
 MiB, GiB = 2**20, 2**30
@@ -327,6 +327,17 @@ def early_suite(base):
     check("...and the report says why it took long", "could not stop early" in html)
     r, a, html, wrote = run_early(base, "healthy", cursor=2 * G, in_use=True)
     check("genuine drive in use: still passes", a["label"] == "Passed", a["label"])
+
+    # Each check's figures are kept, not just the last, so a result file shows whether what the drive held stopped growing.
+    r, a, html, wrote = run_early(base, "discard", capacity=G)
+    h = r.check_history
+    check("every check is recorded, the last one matching the summary figures",
+          len(h) == r.checks >= 2 and h[-1] == [r.check_written, r.check_spots, r.check_lost] and
+          all(x[0] < y[0] for x, y in zip(h, h[1:])), h)
+    r, a, html, wrote = run_early(base, "healthy")
+    check("healthy drive: every check shows nothing lost", r.check_history and all(x[2] == 0 for x in r.check_history),
+          r.check_history)
+    check("the result says which version ran the test", r.to_dict()["app_version"] == __version__, r.app_version)
 
     r, a, html, wrote = run_early(base, "healthy", total=200 * MiB)
     check("small drive: no checks, passes", a["label"] == "Passed" and r.checks == 0, f"{a['label']} {r.checks}")
@@ -1407,6 +1418,27 @@ def review_quick_suite(base, L):
     r, a, _ = run_quick(base, dev)
     check("only the upper half of the writes refused: not 'every write refused'",
           not r.writes_refused and not a["refused"], f"{a['kind']} {r.writes_refused}")
+
+    # spots with a reported write error are not "silently lost": no 'possibly fake' from them (quick test)
+    spread = ["bad" if i % 5 < 2 else "good" for i in range(100)]      # 40 bad spots, not one fake-like block
+    size_ok = 31_914_983_424      # not a round size, so 'possibly fake' can only come from big_loss
+    werr = dict(r.to_dict(), drive=dict(r.drive, disk_size=size_ok, total=size_ok, partition_length=size_ok),
+                completed=True, error_samples=40, read_errors=0, write_errors=40, unsteady_samples=0,
+                bad_samples=40, checked_samples=100, cells=spread, cancelled=False, disconnected=False,
+                fatal_error=None, stopped_early=False)
+    a_w = report.analyse(werr, None)
+    check("many write errors in a quick test: plain 'Faulty', nothing 'silently lost'",
+          a_w["label"] == "Faulty" and not a_w["big_loss"] and not a_w["maybe_fake"],
+          f"{a_w['label']} big_loss={a_w['big_loss']}")
+    a_s = report.analyse(dict(werr, error_samples=0, write_errors=0), None)
+    check("...but the same share lost silently still reads 'Faulty, possibly fake'",
+          a_s["label"] == "Faulty, possibly fake" and a_s["big_loss"], a_s["label"])
+    a_m = report.analyse(dict(werr, error_samples=30, write_errors=30), None)
+    check("...and 10 silent losses next to 30 write errors (14% of the rest) stay below the 25% line",
+          not a_m["big_loss"] and a_m["label"] == "Faulty", f"{a_m['label']} {a_m['big_loss']}")
+    a_old = report.analyse({k: v for k, v in werr.items() if k != "error_samples"}, None)
+    check("...also for results saved before 1.2.2 (no error_samples)",
+          a_old["label"] == "Faulty" and not a_old["big_loss"], a_old["label"])
 
     # locking: the drive is dismounted only once it is locked, and never forced
     real_handle, calls = engine.Handle, []
