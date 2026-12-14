@@ -412,6 +412,9 @@ def full_suite(base):
     check("quick test, every write refused with an error: still 'not saving', and the report says it was refused",
           a_ref["kind"] == "not_saving" and a_ref["refused"] and "Every write was refused" in page
           and "refused every write" in page and "shows it as saved" not in page, a_ref["label"])
+    mixed_r = dict(refused_r, write_errors=3, read_errors=97)      # not every spot had a write error
+    check("...not when some of the errors were read errors", not report.analyse(mixed_r, None)["refused"]
+          and "Every write was refused" not in report.build_html(mixed_r, "Sim", 8))
     silent_r = dict(refused_r, error_samples=0, write_errors=0)
     page = report.build_html(silent_r, "Sim", 8)
     check("...but nothing kept without any error keeps the old wording",

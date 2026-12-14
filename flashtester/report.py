@@ -147,7 +147,7 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
     # Quick test where the drive itself refused every write with an error: it says so, unlike a drive that
     # accepts writes and keeps nothing, so the report must not describe silent loss (V4, V8).
     a["refused"] = bool(a["not_saving"] and quick and not r.get("writes_ignored")
-                        and r["write_errors"] > 0 and r.get("checked_samples", 0) > 0
+                        and r["write_errors"] > 0 and not r.get("read_errors") and r.get("checked_samples", 0) > 0
                         and r.get("error_samples", 0) >= r.get("checked_samples", 0))
     # If existing files fill a fake card's real memory, its free space fails the same way.
     a["could_be_full_fake"] = a["not_saving"] and existing > min(0.25 * (d.get("total") or 1), GB)
