@@ -197,6 +197,7 @@ These look like things to simplify. Each is there for a reason, often because so
 | D23 | A later restore reads at most 8 unreadable spots block by block each time (`SLOW_SPOTS`) | Each failed read can take many seconds. The saved data of the rest is kept for another try |
 | D24 | Test files are never compressed (`no_compression`) | On a compressed NTFS drive Windows would store less than the test wrote |
 | D25 | The details file records what a spot held after its data couldn't be put back (`_note_left`) | Otherwise a later restore can't tell the drive's own garbage from new files, and could never repair the spot |
+| D26 | A result records the version that ran the test (`app_version`) and every check made while filling (`check_history`), not just the last | The method has changed between versions, so a saved result is only readable with its version. Whether what a drive holds stops growing can't be seen from the last check alone. Neither affects a verdict |
 
 ## 6. Wording
 
