@@ -237,7 +237,8 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
     if quick:
         # Only silent loss counts here: spots where the drive reported an error are not "silently lost" (V4).
         # (results saved before 1.2.2 don't have error_samples)
-        errs = max(r.get("error_samples", 0), r.get("read_errors", 0), r["write_errors"])
+        # (write_errors also counts events that aren't spots, so error_samples is used when it exists)
+        errs = r["error_samples"] if "error_samples" in r else max(r.get("read_errors", 0), r["write_errors"])
         quiet = r.get("checked_samples", 0) - errs - r.get("unsteady_samples", 0)
         a["big_loss"] = quiet > 0 and r["bad_samples"] - errs - r.get("unsteady_samples", 0) >= 0.25 * quiet
     else:
