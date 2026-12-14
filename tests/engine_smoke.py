@@ -1372,6 +1372,27 @@ def review_quick_suite(base, L):
                  cells=["good"] * 100 + ["bad"] * 156)
     check("...also when neither kind is the majority", report.analyse(mixed, None)["kind"] == "faulty")
 
+    # spots with a reported write error are not "silently lost": no 'possibly fake' from them (quick test)
+    spread = ["bad" if i % 5 < 2 else "good" for i in range(100)]      # 40 bad spots, not one fake-like block
+    size_ok = 31_914_983_424      # not a round size, so 'possibly fake' can only come from big_loss
+    werr = dict(r.to_dict(), drive=dict(r.drive, disk_size=size_ok, total=size_ok, partition_length=size_ok),
+                completed=True, error_samples=40, read_errors=0, write_errors=40, unsteady_samples=0,
+                bad_samples=40, checked_samples=100, cells=spread, cancelled=False, disconnected=False,
+                fatal_error=None, stopped_early=False)
+    a_w = report.analyse(werr, None)
+    check("many write errors in a quick test: plain 'Faulty', nothing 'silently lost'",
+          a_w["label"] == "Faulty" and not a_w["big_loss"] and not a_w["maybe_fake"],
+          f"{a_w['label']} big_loss={a_w['big_loss']}")
+    a_s = report.analyse(dict(werr, error_samples=0, write_errors=0), None)
+    check("...but the same share lost silently still reads 'Faulty, possibly fake'",
+          a_s["label"] == "Faulty, possibly fake" and a_s["big_loss"], a_s["label"])
+    a_m = report.analyse(dict(werr, error_samples=30, write_errors=30), None)
+    check("...and 10 silent losses next to 30 write errors (14% of the rest) stay below the 25% line",
+          not a_m["big_loss"] and a_m["label"] == "Faulty", f"{a_m['label']} {a_m['big_loss']}")
+    a_old = report.analyse({k: v for k, v in werr.items() if k != "error_samples"}, None)
+    check("...also for results saved before 1.2.2 (no error_samples)",
+          a_old["label"] == "Faulty" and not a_old["big_loss"], a_old["label"])
+
     # locking: the drive is dismounted only once it is locked, and never forced
     real_handle, calls = engine.Handle, []
 
