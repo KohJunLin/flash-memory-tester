@@ -35,7 +35,7 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from typing import Callable
 
-from . import winio
+from . import __version__, winio
 from .winio import AlignedBuffer, Handle, WinIOError
 
 SECT = 4096
@@ -148,6 +148,7 @@ def _access_denied(e: BaseException) -> bool:
 class TestResult:
     mode: str                                  # "full" | "quick"
     drive: dict
+    app_version: str = __version__             # the version that ran the test: the method has changed between versions
     started: str = ""
     finished: str = ""
     completed: bool = False
@@ -165,6 +166,7 @@ class TestResult:
     check_written: int = 0                     # last such check: bytes written by then, spots read, spots lost
     check_spots: int = 0
     check_lost: int = 0
+    check_history: list = field(default_factory=list)   # every check: [bytes written, spots read, spots lost]
     stopped_early: bool = False                # much of the data was gone, so the rest wasn't filled
     displaced: bool = False                    # data that had read back correctly vanished, oldest first
     tested_bytes: int = 0                      # bytes actually read back and checked
@@ -191,6 +193,7 @@ class TestResult:
     unreadable_samples: int = 0
     unsteady_samples: int = 0                  # quick mode: spots that read differently each time, so never written
     error_samples: int = 0                     # quick mode: spots with a write error, a read error or both
+    writes_refused: bool = False               # quick mode: every write that was tried gave an error
     restore_problems: int = 0
     backup_kept: bool = False                  # quick test: original data still saved on this PC
     cells: list[str] = field(default_factory=list)
@@ -764,6 +767,7 @@ class FullTest(_Base):
             return False
         res.checks += 1
         res.check_written, res.check_spots, res.check_lost = off, n, gone
+        res.check_history.append([off, n, gone])
         stop = gone >= STOP_SHARE * n and gone / n * off >= STOP_BYTES
         if stop:
             res.stopped_early = True
@@ -1786,6 +1790,7 @@ class QuickTest(_Base):
             attempted = [i for i in range(self.n) if i not in unreadable]
             if attempted and not res.cancelled and all(i in write_failed for i in attempted):
                 res.notes.insert(0, "The drive refused every test write.")
+                res.writes_refused = True
 
             # 3. read every spot back
             if not res.cancelled:

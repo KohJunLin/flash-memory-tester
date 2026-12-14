@@ -84,6 +84,15 @@ def early(kind):
                 check_spots=90, check_lost=30, stopped_early=True, displaced=kind == "newest")
 
 
+def early_leaky():
+    """The real "2 TB" stick seen with 1.2.2 (its numbers): 5.37 GB written, the first 3.42 GB intact, then 88% of
+    the next 1.95 GB lost without errors, stopped early."""
+    r = early("discard")
+    return dict(r, tested_bytes=5_368_709_120, bad_bytes=1_712_816_128, first_bad_offset=3_421_601_792,
+                first_bad_place=3_421_765_632, garbage_sectors=418_104, existing_bytes=163_840, check_spots=80,
+                check_lost=26, check_written=5_368_709_120, checks=5, cells=["partial"] + ["untested"] * 127)
+
+
 def full_wrap():
     """A 32 GB fake with 4 GiB of real memory that wraps around: only the last 4 GiB written survive."""
     period = 4 * 2**30
@@ -224,6 +233,7 @@ if __name__ == "__main__":
                                 ("newestonly", full_newest_only(), "NoName Ultra", 32),
                                 ("early", early("discard"), "NoName 2TB", 2000),
                                 ("earlynewest", early("newest"), "NoName 2TB newest", 2000),
+                                ("earlyleaky", early_leaky(), "NoName 2TB leaky", 2000),
                                 ("wrap", full_wrap(), "NoName Ultra", 32),
                                 ("partial", partial_pass(), "Raspberry Pi card", 32),
                                 ("disconnected", disconnected(), "SanDisk Ultra", 32),

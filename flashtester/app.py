@@ -200,7 +200,7 @@ class App(tk.Tk):
         leg = ttk.Frame(outer)
         leg.pack(anchor="w")
         for key, text in (("untested", "Not yet tested"), ("written", "Written"), ("good", "Works"),
-                          ("partial", "Some errors"), ("bad", "Fails")):
+                          ("partial", "Some data lost or wrong"), ("bad", "Fails")):
             c = tk.Canvas(leg, width=12, height=12, bg="#ffffff", highlightthickness=0)
             c.create_rectangle(1, 1, 11, 11, fill=COLORS[key], outline="")
             c.pack(side="left", padx=(0, 4))

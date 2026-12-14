@@ -44,6 +44,12 @@ def pct(part, whole) -> str:
     return f"{v:.1f}%"
 
 
+def rough_share(part, whole) -> str:
+    """A rough percentage for prose. Never "about 0%": a "2 TB" fake with 4 GB of memory stores 0.2%."""
+    v = part / whole * 100 if whole else 0
+    return "less than 1%" if v < 1 else f"only about {v:.0f}%"
+
+
 def mbps(n):
     return f"{n / 1e6:.1f} MB/s" if n else "n/a"
 
@@ -138,6 +144,9 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
     # Full test that ended before all the free space was filled, without having found much missing.
     a["short"] = not quick and not early and not r.get("writes_ignored") and tested < (r.get("planned_bytes") or 0)
     a["not_saving"] = (nothing_kept or r.get("writes_ignored", False)) and not a["wrap"] and not a["displaced"]
+    # Quick test where the drive itself refused every write with an error: it says so, unlike a drive that
+    # accepts writes and keeps nothing, so the report must not describe silent loss (V4, V8).
+    a["refused"] = bool(a["not_saving"] and quick and not r.get("writes_ignored") and r.get("writes_refused"))
     # If existing files fill a fake card's real memory, its free space fails the same way.
     a["could_be_full_fake"] = a["not_saving"] and existing > min(0.25 * (d.get("total") or 1), GB)
 
@@ -235,7 +244,12 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
     # loses a large share that needn't be at the end. Neither proves a fake, so the verdict only warns.
     a["odd_size"] = quick and suspicious_size(reported)
     if quick:
-        a["big_loss"] = compared > 0 and r["bad_samples"] - skipped >= 0.25 * compared
+        # Only silent loss counts here: spots where the drive reported an error are not "silently lost" (V4).
+        # (results saved before 1.2.2 don't have error_samples)
+        # (write_errors also counts events that aren't spots, so error_samples is used when it exists)
+        errs = r["error_samples"] if "error_samples" in r else max(r.get("read_errors", 0), r["write_errors"])
+        quiet = r.get("checked_samples", 0) - errs - r.get("unsteady_samples", 0)
+        a["big_loss"] = quiet > 0 and r["bad_samples"] - errs - r.get("unsteady_samples", 0) >= 0.25 * quiet
     else:
         a["big_loss"] = compared > 0 and bad - unread >= 0.25 * compared
     a["maybe_fake"] = (a["kind"] == "faulty" and (a["odd_size"] or a["big_loss"] or a["few_tested"] or
@@ -413,6 +427,10 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                     f"{same}: the writes had no effect. This is how many memory cards and USB drives behave after they "
                     "fail. They lock themselves read-only to protect the files already on them, without telling the "
                     "computer.")
+        elif a["refused"]:
+            summ = ("The drive reported a write error every time the test tried to write to it, and none of the test "
+                    "data was kept, not even at the start of the space tested. Failed drives often do this, for "
+                    "example after locking themselves read-only.")
         else:
             summ = ("None of the test data written to the drive was kept, not even at the start of the space tested. "
                     "A fake-capacity drive normally stores its first few gigabytes correctly, so this points to a drive "
@@ -450,14 +468,19 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                       "fake that reports errors when its real memory is full could do it too, so this test can’t tell which "
                       "it is.")
         elif a.get("end_only") and not a["short"]:
-            summ = ("The errors are only at the end of what was tested, in a few percent of the drive. A capacity fake "
+            summ = ("The data lost or wrong is only at the end of what was tested, in a few percent of the drive. A capacity fake "
                     "loses a much larger share, so this points to worn or faulty memory rather than a fake. Data stored "
                     "there may be corrupted.")
         elif a["short"]:
             summ = ("The test ended before all the free space was filled, so this covers only part of the drive (see "
                     "<i>What was found</i>). Data stored on this drive may be corrupted.")
+        elif a["early"]:
+            summ = ("The test stopped early because much of the data written could not be read back correctly. Most "
+                    "capacity fakes store everything up to their real size and lose everything after it. This drive "
+                    "didn’t, so this points to failing or poor-quality memory. Data stored on this drive may be "
+                    "corrupted.")
         else:
-            summ = ("The errors are not in one block at the end of the drive, as they are on most capacity fakes. "
+            summ = ("The data lost or wrong is not in one block at the end of the drive, as it is on most capacity fakes. "
                     "This points to failing or poor-quality memory. Data stored on this drive may be corrupted.")
     elif kind == "incomplete" and a.get("nothing_checked") and r.get("checks"):
         head = "The test stopped before the full check."
@@ -595,7 +618,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     legend = []
     if "g" in used: legend.append('<span><span class="sw c-g"></span>Stored and read back correctly</span>')
     if "b" in used: legend.append('<span><span class="sw c-b"></span>Data lost or wrong</span>')
-    if "p" in used: legend.append('<span><span class="sw c-p"></span>Some errors</span>')
+    if "p" in used: legend.append('<span><span class="sw c-p"></span>Some data lost or wrong</span>')
     if "u" in used: legend.append('<span><span class="sw c-u"></span>Not tested</span>')
     marker = ""
     axis_h = ""
@@ -663,6 +686,9 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     elif kind == "not_saving":
         if quick:
             f.append(f"<b>None of the {checked} spots kept the test data.</b>")
+            if a["refused"]:
+                f.append("<b>Every write was refused.</b> The drive reported a write error each time the test wrote "
+                         "to it.")
             if ignored:
                 f.append("<b>Same content before and after.</b> At every spot, after test data was written over it, the "
                          "drive still returned exactly the data that was there before the test.")
@@ -712,9 +738,14 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                  ("only in the last few percent of the drive" if quick else
                   "only at the end of what was tested, in a few percent of the drive") if a.get("end_only") else
                  "almost all of it from one point in the free space onwards" if a["few_tested"] else
-                 f"almost all of them from about {gb(a['errors_from'], 1)} onwards" if a["errors_from"] is not None else
+                 f"almost all from about {gb(a['errors_from'], 1)} onwards" if a["errors_from"] is not None else
+                 # after an early stop, most of the drive wasn't tested, so nothing is known about its end
+                 "" if a["early"] else
                  "not in one block at the end of the drive")
-        f.append(f"<b>Errors were found in {'%d of %d spots' % (r['bad_samples'], n) if quick else size(r['bad_bytes']) + ' of data'}</b>, {where}.")
+        lost = (f"{r['bad_samples']} of {n} spots" if quick else
+                f"{size(r['bad_bytes'])} of the {gb(tested)} written before the test stopped" if not where else
+                f"{size(r['bad_bytes'])} of the test data")
+        f.append(f"<b>Data was lost or wrong in {lost}</b>{', ' + where if where else ''}.")
     if r["write_errors"] or r["read_errors"]:
         f.append(f"<b>The drive reported {r['write_errors']} write error(s) and {r['read_errors']} read error(s).</b>")
     elif kind in ("fake", "faulty", "not_saving"):
@@ -773,7 +804,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
   opened, and the drive’s record of its files can be damaged, putting earlier files at risk too.""")
         means = f"""
   <p>The drive is not what it claims to be: a genuine drive stores data across its full reported capacity, and
-  this one stores only about {a['usable'] / reported * 100 if reported else 0:.0f}% of it.</p>
+  this one stores {rough_share(a['usable'], reported)} of it.</p>
   <ul>
     {'<li><b>A suspiciously round size.</b> The drive reports exactly ' + f"{reported:,}" + f' bytes ({reported // 2**20:,} MiB), a round figure typical of tampered drives. Genuine drives usually report slightly less than their label.</li>' if a['round_size'] else ''}
     {'' if a['displaced'] else f"<li><b>Real storage of about {about}.</b> Counterfeits are made from smaller, cheaper memory than the label says.</li>"}
@@ -787,13 +818,18 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                  "<b>Buy replacements from authorised retailers</b>, be wary of prices far below the usual market price, and test new cards and USB drives before trusting them."]
         aside = "The drive could be reformatted to use only its real capacity, but memory used in counterfeits is often low quality, so this is not recommended for anything important."
     elif kind == "not_saving":
-        means = """
+        saved_note = ("cannot be saved: the drive refuses writes, so the camera, phone or computer is likely to show "
+                      "an error" if a["refused"] else
+                      "is lost, even though the camera, phone or computer shows it as saved")
+        undo_note = ("Deleting files or formatting the drive will most likely fail with an error too."
+                     if a["refused"] else
+                     "Deleting files or formatting the drive appears to work, but changes nothing: the files are back "
+                     "the next time the drive is inserted.")
+        means = f"""
   <p>The drive has most likely reached the end of its life or developed a fault. Many cards and USB drives respond to this by
-  becoming permanently read-only: files already on the drive can still be read, but nothing new is saved. Deleting
-  files or formatting the drive appears to work, but changes nothing: the files are back the next time the drive is
-  inserted.</p>
+  becoming permanently read-only: files already on the drive can still be read, but nothing new is saved. {undo_note}</p>
   <div class="callout"><b>The practical risk:</b> anything saved to this drive, such as new photos, videos or files,
-  is lost, even though the camera, phone or computer shows it as saved. The files already on it can usually still
+  {saved_note}. The files already on it can usually still
   be copied off.</div>"""
         steps = ["<b>Copy the files you need off the drive now</b>, while they can still be read, and check the copies open.",
                  "<b>Stop using the drive.</b> Formatting or repair tools can’t make it save data again.",
@@ -807,7 +843,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
             signs += (f"<li><b>Almost everything from about {gb(a['errors_from'], 1)} onwards failed.</b> Fakes fail like "
                       "this above their real size. But they usually do it silently, and this drive reported errors, as "
                       "failing drives do.</li>")
-        if a["odd_size"]:
+        if a["odd_size"] or (not quick and suspicious_size(reported)):
             signs += (f"<li><b>A suspiciously round size.</b> The drive reports exactly {reported:,} bytes "
                       f"({reported // 2**20:,} MiB), a round figure typical of tampered drives. Genuine drives usually "
                       "report slightly less than their label.</li>")

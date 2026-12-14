@@ -127,8 +127,8 @@ README's verdict table and in that function.
 | Passed, but possibly fake | Quick test passed, but the size is suspicious (`suspicious_size`) |
 | Not genuine (fake capacity) | Evidence of *missing* memory: a working part then (almost) all silently lost, wrap-around, or old data seen disappearing |
 | Faulty | Errors that don't fit a fake, or the drive stopped accepting data (`write_stop`) |
-| Faulty, possibly fake | Faulty, and one of: a suspicious size (quick test), at least 25% silently lost, the pattern of a fake but mostly with reported errors (`errors_from`), or that pattern in the little free space of a nearly full drive (`few_tested`) |
-| Faulty (not saving data) | Nothing written was kept, not even at the start of the free space (`at_start`) |
+| Faulty, possibly fake | Faulty, and one of: a suspicious size (quick test), at least 25% silently lost (spots with a reported error or unsteady data don't count, V4/V11), the pattern of a fake but mostly with reported errors (`errors_from`), or that pattern in the little free space of a nearly full drive (`few_tested`) |
+| Faulty (not saving data) | Nothing written was kept, not even at the start of the free space (`at_start`). If the quick test's drive reported a write error for every write that was tried (`writes_refused`), the report says it refused the writes and doesn't call the loss silent (V4, V8) |
 | Test incomplete | Cancelled, disconnected or failed part-way; covers only what was checked |
 | Test could not run | Stopped before anything was checked |
 
@@ -162,6 +162,11 @@ README's verdict table and in that function.
   once, not three times, because the drive is faulty anyway.
 - **V11. Data that changes isn't a reported error.** Spots that read differently each time (`unsteady`) count as bad, but
   never as errors the drive reported (V4) and never as proof that it isn't saving.
+- **V12. Say what was measured, and no more.** Findings call silent loss "data lost or wrong", not "errors", which the
+  drive reports (V4, V11). After an early stop they say where the loss was found (in the data written), not where it lies
+  on the drive, because most of the drive wasn't tested. "Not genuine" gives the share of the reported size as "less than
+  1%" rather than "about 0%". A suspiciously round size is listed among the signs in a full test's "possibly fake" verdict
+  too, but it never decides a verdict (V1).
 
 ## 5. Decisions and why
 
@@ -194,6 +199,7 @@ These look like things to simplify. Each is there for a reason, often because so
 | D23 | A later restore reads at most 8 unreadable spots block by block each time (`SLOW_SPOTS`) | Each failed read can take many seconds. The saved data of the rest is kept for another try |
 | D24 | Test files are never compressed (`no_compression`) | On a compressed NTFS drive Windows would store less than the test wrote |
 | D25 | The details file records what a spot held after its data couldn't be put back (`_note_left`) | Otherwise a later restore can't tell the drive's own garbage from new files, and could never repair the spot |
+| D26 | A result records the version that ran the test (`app_version`) and every check made while filling (`check_history`), not just the last | The method has changed between versions, so a saved result is only readable with its version. Whether what a drive holds stops growing can't be seen from the last check alone. Neither affects a verdict |
 
 ## 6. Wording
 
