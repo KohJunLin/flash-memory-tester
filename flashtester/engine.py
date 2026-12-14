@@ -1434,7 +1434,10 @@ def restore_backup(meta: dict, progress: Callable[[int, int], None] | None = Non
             # or this one was reformatted or used since. Unreadable spots don't change that.
             return False, (f"The drive in {letter}: doesn't hold this test's data any more, so nothing was "
                            "changed. It may be a different drive, or the drive was reformatted or used since, or is "
-                           "faulty. The saved data is kept. Once you don't need it, choose No next time to delete it.")
+                           "faulty. The app can't put the saved data back by itself in this case, because it can't be sure "
+                           "this is the drive it was taken from. The saved data is kept in the folder "
+                           "%LOCALAPPDATA%\\FlashMemoryTester (files starting with quick-backup-); copy that folder if "
+                           "you want to keep it. Once you don't need it, choose No next time to delete it.")
         if not todo and not unknown:
             nothing_needed = True
         # Blocks that can't be read are given their saved content back: what they hold can't be checked, and
@@ -2104,7 +2107,9 @@ class QuickTest(_Base):
         else:
             if foreign and same < max(2, foreign):
                 res.notes.append("The drive held neither the test's data nor its original data, so nothing was written to "
-                                 "it. It may have been swapped, or stopped working properly.")
+                                 "it. It may have been swapped, or stopped working properly. The saved original data is kept, "
+                                 "but the app can't put it back by itself in this case, because it can't be sure this is the "
+                                 "drive it was taken from.")
                 return False
         # Highest spots first: on a wrap-around fake they land on lower ones, which are then fixed last.
         locked = broke = False

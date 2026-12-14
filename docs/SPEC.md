@@ -261,4 +261,6 @@ For the maintainer to decide. Remove an entry once it is settled, and update the
   and most hold something else, the restore refuses to write (the "is this still the drive that was tested?" check) and
   records nothing about what the spots hold, so the saved data can never be put back later, even once the drive works
   again. Recording what each spot holds would allow a later retry, but would also allow writing over a swapped card whose
-  content doesn't change. Which risk is worse? (Found by two reviewers in the 1.2.2 review; not changed.)
+  content doesn't change. Which risk is worse?
+  Decided for now: only the messages say plainly that the app can't put the saved data back by itself and where the
+  saved file is. The rule itself is unchanged; a change to it needs a test on a real card. (Found by two reviewers in the 1.2.2 review; not changed.)
