@@ -193,6 +193,7 @@ class TestResult:
     unreadable_samples: int = 0
     unsteady_samples: int = 0                  # quick mode: spots that read differently each time, so never written
     error_samples: int = 0                     # quick mode: spots with a write error, a read error or both
+    writes_refused: bool = False               # quick mode: every write that was tried gave an error
     restore_problems: int = 0
     backup_kept: bool = False                  # quick test: original data still saved on this PC
     cells: list[str] = field(default_factory=list)
@@ -1784,6 +1785,7 @@ class QuickTest(_Base):
             attempted = [i for i in range(self.n) if i not in unreadable]
             if attempted and not res.cancelled and all(i in write_failed for i in attempted):
                 res.notes.insert(0, "The drive refused every test write.")
+                res.writes_refused = True
 
             # 3. read every spot back
             if not res.cancelled:
