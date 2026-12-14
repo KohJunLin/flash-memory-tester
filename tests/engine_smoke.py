@@ -13,7 +13,7 @@ import struct
 import sys
 import threading
 
-from flashtester import engine, report, winio
+from flashtester import __version__, engine, report, winio
 from flashtester.winio import WinIOError
 
 MiB, GiB = 2**20, 2**30
@@ -299,6 +299,17 @@ def early_suite(base):
     check("...and the report says why it took long", "could not stop early" in html)
     r, a, html, wrote = run_early(base, "healthy", cursor=2 * G, in_use=True)
     check("genuine drive in use: still passes", a["label"] == "Passed", a["label"])
+
+    # Each check's figures are kept, not just the last, so a result file shows whether what the drive held stopped growing.
+    r, a, html, wrote = run_early(base, "discard", capacity=G)
+    h = r.check_history
+    check("every check is recorded, the last one matching the summary figures",
+          len(h) == r.checks >= 2 and h[-1] == [r.check_written, r.check_spots, r.check_lost] and
+          all(x[0] < y[0] for x, y in zip(h, h[1:])), h)
+    r, a, html, wrote = run_early(base, "healthy")
+    check("healthy drive: every check shows nothing lost", r.check_history and all(x[2] == 0 for x in r.check_history),
+          r.check_history)
+    check("the result says which version ran the test", r.to_dict()["app_version"] == __version__, r.app_version)
 
     r, a, html, wrote = run_early(base, "healthy", total=200 * MiB)
     check("small drive: no checks, passes", a["label"] == "Passed" and r.checks == 0, f"{a['label']} {r.checks}")

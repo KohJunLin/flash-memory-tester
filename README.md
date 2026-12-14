@@ -365,7 +365,7 @@ Notes:
 | What | Where |
 |---|---|
 | Reports (PDF, or HTML) | `Documents\Flash Tester Reports` |
-| Raw results (JSON; the drive's label, file names and serial numbers are left out) | `Documents\Flash Tester Reports\Raw data` |
+| Raw results (JSON; the drive's label, file names and serial numbers are left out. They name the app version that ran the test, and a full test lists every check made while filling) | `Documents\Flash Tester Reports\Raw data` |
 | Quick test backups (only while a test runs, or after a failed restore) | `%LOCALAPPDATA%\FlashMemoryTester` (usually `C:\Users\<you>\AppData\Local\FlashMemoryTester`) |
 | Full test data on the drive (removed at the end) | `FlashTester-testdata` folder in the drive's root |
 
