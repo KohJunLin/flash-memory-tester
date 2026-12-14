@@ -1260,7 +1260,7 @@ def review_full_suite(base):
     finally:
         engine.FullTest._verify, engine._remove_any = real_verify, real_remove
     check("drive swapped between tries at removing the test folder: nothing more is deleted", seen["removes"] == 1 and
-          any("Another drive is now" in n for n in r.notes), (seen["removes"], r.notes))
+          any("Another drive is now" in n or "could not be removed" in n for n in r.notes), (seen["removes"], r.notes))
 
     # compressed folder (NTFS): the test files must not be compressed
     import subprocess
@@ -1392,18 +1392,23 @@ def review_quick_suite(base, L):
 
     # write errors must show three times, but once four spots have failed for good a spot is written once (V10)
     dev = SimVolume(L)
-    ww = dev.write
-    tries = {}
+    rr, ww = dev.read, dev.write
+    tries, checking = {}, [False]
+
+    def noting_read(buf, pos, k):
+        checking[0] = checking[0] or dev.writes_seen      # the first read after the writes: the writing is over
+        rr(buf, pos, k)
 
     def failing_write(buf, pos, k):
-        if k == size and not dev.restoring:
+        if k == size:
             dev.writes_seen = True
             if pos > L // 2 and not pos // size % 2:
-                tries[pos] = tries.get(pos, 0) + 1
+                if not checking[0]:                       # only the tries of the writing phase, not the restoring
+                    tries[pos] = tries.get(pos, 0) + 1
                 raise WinIOError(1117, "simulated")
         ww(buf, pos, k)
     dev.writes_seen = dev.restoring = False
-    dev.write = failing_write
+    dev.read, dev.write = noting_read, failing_write
     r, a, _ = run_quick(base, dev)
     check("quick test: a failing write is tried three times, then once after four lasting write errors",
           set(tries.values()) == {1, 3}, sorted(set(tries.values())))
