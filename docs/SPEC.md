@@ -165,6 +165,9 @@ README's verdict table and in that function.
   on the drive, because most of the drive wasn't tested. "Not genuine" gives the share of the reported size as "less than
   1%" rather than "about 0%". A suspiciously round size is listed among the signs in a full test's "possibly fake" verdict
   too, but it never decides a verdict (V1).
+- **V13. Data that didn't start at the beginning proves nothing about the part before it.** In the full test, if Windows
+  put the test data away from the start of the free space and nothing was kept from the first byte on, only an upper
+  limit is known. The label is "Faulty, possibly fake", and the report says the first part wasn't tested and gives no capacity.
 
 ## 5. Decisions and why
 
@@ -177,8 +180,8 @@ These look like things to simplify. Each is there for a reason, often because so
 | D3 | The quick test writes all spots before reading any | Wrap-around shows only once later writes have landed on earlier ones |
 | D4 | The full test first writes a small file twice, with different data | Detects a silently read-only drive in seconds, without filling it |
 | D5 | The full test locks and dismounts the drive for a moment first (`_reset_allocation`) | Windows carries on writing where it last stopped, even after files are deleted. On a real fake, a second test started past the real memory and gave the wrong verdict |
-| D6 | It then looks up where its first file really went (`_at_start`). If not at the start, it doesn't stop early or conclude that writes are ignored | D5 isn't possible while another program uses the drive |
-| D7 | It checks samples while filling and stops once at least 25% *and* 1 GiB are gone (`CHECK_*`, `STOP_*`) | Filling a slow "2 TB" fake takes days. The 1 GiB minimum stops a small bad patch from ending the test |
+| D6 | It then looks up where its first file really went (`_at_start`). If not at the start, it doesn't conclude that writes are ignored, says that the part before wasn't tested, and with no good data below the loss gives only an upper limit (`upper`): "Faulty, possibly fake", never "Not genuine" (V1, V13). The loss check runs wherever the data lies | D5 isn't possible while another program uses the drive, and Windows can start new files well past the start even after D5: a real fake's damaged file system put every new file 10 GiB in (the test would have run for days without an early stop), and on the same drive, freshly formatted, new files began at the next 2 GiB mark after 1.5 GiB of files. Loss is loss wherever the data lies, and a drive that keeps its data loses none, so checking is safe for good drives |
+| D7 | It checks samples while filling. Once at least 25% *and* 1 GiB are gone it keeps writing until `STOP_TAIL` (4 GiB) is written past the first lost sample, or the free space ends, then stops (`CHECK_*`, `STOP_*`). If most of the lost samples were unreadable rather than wrong, it stops at once | Filling a slow "2 TB" fake takes days. The 1 GiB minimum stops a small bad patch from ending the test. The tail matters because the 90% in the verdict is a share of what was written past the first loss: a few surviving pieces (a real fake seemed to keep its newest 0.2 GB) are 12% of a 2 GB tail but 5% of a 4 GB one. Unreadable data is a fault, and more writing won't change it |
 | D8 | Each sample problem must show twice | One read glitch must not end the test |
 | D9 | Sample spacing doubles, so later checks revisit earlier spots | Seeing good data disappear is the proof that a drive drops old data (`displaced`) |
 | D10 | Real capacity comes from where the first lost data was on the drive (`first_bad_place`) | Adding up existing files and good test data was 1 GB too high on a real card, because the files lay beyond its real memory |
@@ -222,6 +225,10 @@ can't show how Windows or a real controller behaves: D5, D10 and D15 were all fo
 | Genuine 16 GB card, empty (1.2.1, from the built exe) | Full test: passed in 7 minutes, filled completely, no errors. Quick test: passed in under a minute, and the whole card was bit-for-bit identical afterwards |
 | Genuine 16 GB card (before 1.2.0) | Both tests passed. After the quick test the whole card was bit-for-bit identical |
 | Failed 8 GB card, silently read-only (before 1.2.0) | Full test: detected |
+| Fake "2 TB" stick (2,000,000 MiB, FAT32), about 3.42 GB real memory, empty (1.2.2 code, from Python) | Quick test: not genuine, about 4.1 GB, 4 minutes; 50 of 256 spots could not be put back (far above the real memory, where the drive holds nothing) and the saved copy was kept. Full test, stopped soon after the first loss (as before this change): 88% of the tail lost, "Faulty, possibly fake", twice with the same first-loss place to the byte. Never reported an error |
+| The same stick, new rules, empty and freshly formatted | Full test: wrote 4 GiB past the first loss (8.6 GB in all, 27 minutes), 99.99% of the tail lost, "Not genuine", 3.42 GB. Earlier runs had left a few surviving blocks at the end of the data; this one had none |
+| The same stick with 1.5 GiB of files on it (new rules) | Full test: Windows put the test data at 2 GiB, not at the start, yet the loss was found, "Not genuine", 3.42 GB (same place as the empty runs), 6.4 GB written, 20 minutes; the files read back identical afterwards (SHA-256) and the test folder was removed |
+| The same stick before it was reformatted, test data placed 10.7 GB in by a damaged file system | Not stopped early (old rule), stopped by hand after 121 GB; with the new rule it is only simulated |
 | Security software blocking the quick test (also with the built 1.2.2 exe) | Stopped without changing anything, and the report said why. With 1.2.2, the last-opened date of a Windows system file differed afterwards, in a part the test doesn't write to; Windows had most likely updated it |
 
 **Not yet tested on real hardware:**
@@ -230,6 +237,8 @@ can't show how Windows or a real controller behaves: D5, D10 and D15 were all fo
 - wrap-around fakes
 - fakes that keep only the newest data, or fill as they are written to
 - the HTML fallback in its current form, and most error cases
+- the full test's "upper limit" result (V13) on a real drive, and a disconnect or write error during the extra writing past the first loss (both only simulated or untested)
+- the built exe with these changes (only the Python code was run)
 - changes since 1.2.1 that a healthy card doesn't exercise: file names Windows doesn't allow, test files blocked or in use, running out of space,
   repeated write or read errors, a drive that locks itself part-way in either test, cancelling or swapping while deleting, and the stricter rules for keeping and restoring saved data
 

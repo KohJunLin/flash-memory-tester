@@ -136,7 +136,7 @@ you twice before it deletes anything, and **Cancel** stops it, but what is alrea
 | **Passed, but possibly fake** | The spots checked work, but the drive reports a round size often seen on fakes, and some fakes pass a quick test. | Copy important files off. Then run a full test with *Delete all files on the drive first* ticked to find out. |
 | **Not genuine (fake capacity)** | The drive holds much less than it claims. The report says roughly how much really works. | Stop using it for anything you want to keep. Ask the seller for a refund and report the listing. Keep the report, packaging and proof of purchase as evidence. |
 | **Faulty** | Parts of the drive do not store data reliably, or the drive stopped accepting data. | Copy important files off and check they open. Stop using the drive. Ask for a warranty replacement. |
-| **Faulty, possibly fake** | Parts of the drive do not store data reliably, and there are signs it may hold less than it claims: a suspicious size, a large share of the test data lost, or almost everything failing from one point onwards. | Copy important files off and check they open. Stop using the drive and ask for a refund. If you want to know for sure, run a full test once your files are safe. |
+| **Faulty, possibly fake** | Parts of the drive do not store data reliably, and there are signs it may hold less than it claims: a suspicious size, a large share of the test data lost (even if a little of it survived), or almost everything failing from one point onwards. If Windows didn't start the test at the beginning of the drive, the report says the first part wasn't tested. | Copy important files off and check they open. Stop using the drive and ask for a refund. If you want to know for sure, run a full test once your files are safe. |
 | **Faulty (not saving data)** | The drive no longer saves anything new. It has usually locked itself read-only because it is worn out or broken. | Copy your files off now, while they can still be read. The drive can't be repaired. Ask for a warranty replacement. |
 | **Test incomplete** / **Stopped** | The test was cancelled, the drive was disconnected, something interrupted it, or writing or reading kept going wrong and then working when tried again. The report covers only what was checked. | Run the test again and let it finish. If the drive keeps disconnecting, try another USB port or reader. A drive that keeps dropping out can itself be faulty or fake. |
 | **The test could not run** | Nothing was tested. A message box gives the reason. The report says "Nothing was tested" and gives next steps for that reason. | Follow the report's next steps, or see *Problems and fixes* below. |
@@ -385,9 +385,14 @@ real capacity.
   blocks in `FlashTester-testdata`, and reads them all back.
 - While filling, it re-reads up to 128 samples of 1 MB, spread over everything written so far: after the
   first 1 GB, then each time 25% more has been written (10% once something is missing). If at least a
-  quarter of the samples, standing for at least 1 GB, are gone on two reads, it stops filling. It then reads
-  back everything it wrote, so the verdict rests on a full check of that part, not on the samples. A fake
-  with 32 GB of real memory is usually caught after about 45 GB, whatever size it claims.
+  quarter of the samples, standing for at least 1 GB, are gone on two reads, the drive is losing data. It
+  then keeps writing until at least 4 GiB has been written past the first lost sample (or the free space is
+  full, if that comes first), and stops. The extra writing matters: a few pieces that survive, such as the
+  newest data a fake keeps in a small buffer, are a large share of a short run of lost data and a small share
+  of a long one. If most of the lost samples couldn't be read at all (rather than reading back wrong), it stops
+  at once, because that is a fault and more data won't change it. It then reads back everything it wrote, so
+  the verdict rests on a full check of that part, not on the samples. A fake with 4 GB of real memory is
+  usually caught after about 8 GB written, whatever size it claims.
 - If the lost samples had read back correctly earlier and the oldest went first, the drive is dropping old
   data to make room for new: also a fake, even though its first part doesn't work.
 - Stopping early can only show that a drive is bad. A genuine drive is always filled completely.
@@ -395,7 +400,13 @@ real capacity.
   test that can be past a fake's real memory, where nothing is kept. So the test first locks and dismounts
   the drive for a moment, which makes Windows start from the beginning again. It then looks up where its
   first file really went. If that isn't the start of the free space (for example because another program
-  was using the drive), it doesn't stop early and doesn't conclude that the drive ignores writes.
+  was using the drive, or the drive's file system is damaged: a real fake's was, and Windows put every new file
+  10 GiB in; on a clean format it can also begin at the next GiB mark after existing files), the part of the drive before it isn't tested, the report says so, and the test doesn't conclude
+  that the drive ignores writes. The samples are checked and the test stops early all the same, wherever the
+  data lies: a drive that keeps everything loses nothing, so it still passes. If nothing at all was kept from
+  the first byte, only an upper limit is known: the drive keeps nothing from that point, but nothing is known
+  about the part before it. That is *Faulty, possibly fake*, never *Not genuine*, and the report advises
+  unplugging the drive, plugging it in again and testing again.
 - Catches wrap-around of any size.
 - The app doesn't change existing files, unless *Delete all files on the drive first* is ticked. A wrap-around
   fake, or one that keeps only the newest data, can still destroy them while the free space is filled, so the
@@ -441,7 +452,7 @@ real capacity.
 | Passed for the part tested | No errors, but the partition (in the full test also its file system) covers less than 90% of the device, so the rest wasn't tested |
 | Not genuine (fake capacity) | Storage works up to a point, then (almost) everything above it fails, or the drive wraps around and overwrites its own start, or (full test) it drops its oldest data as more is written. In both tests the failing part must start below 97% of what was tested (the full test also needs at least 1% to fail): failures only in the last few percent are a fault, not fake capacity, and the report says so. Unless the full test stopped early, the failing part must also be at least 3% of the whole drive. Wrap-around counts in the full test only if no more data survived than the real capacity it points to (plus 2%, and plus the size of existing files if at least a quarter of the test data was lost and at least half of that was replaced by data from elsewhere). If the drive reported errors for more than half of what failed, it is *Faulty, possibly fake* instead, because fakes usually lose data silently |
 | Faulty | Errors that don't fit the fake pattern above, areas that can't be read, or a drive that stopped accepting data |
-| Passed, but possibly fake / Faulty, possibly fake | A quick test that passed or found faults, on a drive whose size is a multiple of 1,000 MiB or 1 GiB and 0–10% above a size drives are sold as (for example 32,000 MiB as "32 GB"). Also a faulty drive, in either test, that silently lost at least 25% of the data checked (quick test: spots with a reported error or unsteady data don't count as silent), that failed like a fake but mostly with reported errors, or (full test) that failed like a fake in less than 3% of the drive when less than 25% of it could be tested |
+| Passed, but possibly fake / Faulty, possibly fake | A quick test that passed or found faults, on a drive whose size is a multiple of 1,000 MiB or 1 GiB and 0–10% above a size drives are sold as (for example 32,000 MiB as "32 GB"). Also a faulty drive, in either test, that silently lost at least 25% of the data checked (quick test: spots with a reported error or unsteady data don't count as silent), that failed like a fake but mostly with reported errors, or (full test) that failed like a fake in less than 3% of the drive when less than 25% of it could be tested. Also a full test that lost at least 50% but under 90% of what was written after the first loss (the report says how much survived), and one whose data Windows didn't place at the start and lost everything from the first byte on (the report gives only an upper limit) |
 | Faulty (not saving data) | Nothing written was kept, not even at the start (in the full test, only if Windows put the test data at the start of the free space): the drive has failed, usually by silently locking itself read-only. A quick test where the drive reported a write error for every write that was tried says so (the writes were refused) instead of describing silent loss |
 | Test incomplete | Cancelled or drive disconnected (also before anything was checked), an error after testing began, or a full test that could not fill all the free space for a reason that isn't the drive's fault; the report covers only what was actually checked |
 | Test could not run | An error stopped the test before anything was checked. A run that didn't finish, wasn't cancelled and didn't lose the drive always counts as an error, even if the error had no message |
