@@ -401,7 +401,7 @@ real capacity.
   the drive for a moment, which makes Windows start from the beginning again. It then looks up where its
   first file really went. If that isn't the start of the free space (for example because another program
   was using the drive, or the drive's file system is damaged: a real fake's was, and Windows put every new file
-  10 GiB in), the part of the drive before it isn't tested, the report says so, and the test doesn't conclude
+  10 GiB in; on a clean format it can also begin at the next GiB mark after existing files), the part of the drive before it isn't tested, the report says so, and the test doesn't conclude
   that the drive ignores writes. The samples are checked and the test stops early all the same, wherever the
   data lies: a drive that keeps everything loses nothing, so it still passes. If nothing at all was kept from
   the first byte, only an upper limit is known: the drive keeps nothing from that point, but nothing is known
