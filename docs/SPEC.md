@@ -165,6 +165,9 @@ README's verdict table and in that function.
   on the drive, because most of the drive wasn't tested. "Not genuine" gives the share of the reported size as "less than
   1%" rather than "about 0%". A suspiciously round size is listed among the signs in a full test's "possibly fake" verdict
   too, but it never decides a verdict (V1).
+- **V13. Data that didn't start at the beginning proves nothing about the part before it.** In the full test, if Windows
+  put the test data away from the start of the free space and nothing was kept from the first byte on, only an upper
+  limit is known. The label is "Faulty, possibly fake", and the report says the first part wasn't tested and gives no capacity.
 
 ## 5. Decisions and why
 
@@ -177,8 +180,8 @@ These look like things to simplify. Each is there for a reason, often because so
 | D3 | The quick test writes all spots before reading any | Wrap-around shows only once later writes have landed on earlier ones |
 | D4 | The full test first writes a small file twice, with different data | Detects a silently read-only drive in seconds, without filling it |
 | D5 | The full test locks and dismounts the drive for a moment first (`_reset_allocation`) | Windows carries on writing where it last stopped, even after files are deleted. On a real fake, a second test started past the real memory and gave the wrong verdict |
-| D6 | It then looks up where its first file really went (`_at_start`). If not at the start, it doesn't stop early or conclude that writes are ignored | D5 isn't possible while another program uses the drive |
-| D7 | It checks samples while filling and stops once at least 25% *and* 1 GiB are gone (`CHECK_*`, `STOP_*`) | Filling a slow "2 TB" fake takes days. The 1 GiB minimum stops a small bad patch from ending the test |
+| D6 | It then looks up where its first file really went (`_at_start`). If not at the start, it doesn't conclude that writes are ignored, says that the part before wasn't tested, and with no good data below the loss gives only an upper limit (`upper`): "Faulty, possibly fake", never "Not genuine" (V1, V13). The loss check runs wherever the data lies | D5 isn't possible while another program uses the drive, and a damaged file system can put every new file far from the start (a real fake's put them 10 GiB in, so the test would have run for days without an early stop). Loss is loss wherever the data lies, and a drive that keeps its data loses none, so checking is safe for good drives |
+| D7 | It checks samples while filling. Once at least 25% *and* 1 GiB are gone it keeps writing until `STOP_TAIL` (4 GiB) is written past the first lost sample, or the free space ends, then stops (`CHECK_*`, `STOP_*`). If most of the lost samples were unreadable rather than wrong, it stops at once | Filling a slow "2 TB" fake takes days. The 1 GiB minimum stops a small bad patch from ending the test. The tail matters because the 90% in the verdict is a share of what was written past the first loss: a few surviving pieces (a real fake seemed to keep its newest 0.2 GB) are 12% of a 2 GB tail but 5% of a 4 GB one. Unreadable data is a fault, and more writing won't change it |
 | D8 | Each sample problem must show twice | One read glitch must not end the test |
 | D9 | Sample spacing doubles, so later checks revisit earlier spots | Seeing good data disappear is the proof that a drive drops old data (`displaced`) |
 | D10 | Real capacity comes from where the first lost data was on the drive (`first_bad_place`) | Adding up existing files and good test data was 1 GB too high on a real card, because the files lay beyond its real memory |
