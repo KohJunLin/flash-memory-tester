@@ -211,13 +211,16 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
             a["end_only"] = not early and (fb >= 0.97 * tested or tail_lost) and not a["few_tested"]
             if fb > 0 and tail > 0:
                 a["tail_share"] = max(bad - unread, 0) / tail         # how much of what followed the first loss was lost
-        if a["not_at_start"] and (fb or 0) == 0 and bad > 0 and tested:
+        if a["not_at_start"] and (fb or 0) == 0 and tested and bad - unread >= 0.99 * tested and not a["displaced"]:
             a["upper"], a["upper_at"] = True, r.get("first_bad_place")
         # Test positions start at the free space, so add the space existing files occupy (approximate:
         # file systems don't always put free space after the files).
         # Where Windows can tell where the first lost data was, that is the end of the real memory.
         place = r.get("first_bad_place")
         end = place if fb is not None and place is not None and fb <= place <= space else existing + (fb or 0)
+        if fake and a["not_at_start"] and not a["displaced"] and not a["wrap"] and \
+                (place is None or fb < max(64 * 2**20, 0.01 * tested)):
+            fake = False       # nothing known below the loss, or where the data lay is unknown: no size can be stated (V1, V8)
         if fake and unread > 0.5 * bad:
             fake, a["errors_from"] = False, end
         a["usable"] = end if fake else max(tested - bad, 0)
@@ -262,6 +265,7 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
         a["big_loss"] = quiet > 0 and r["bad_samples"] - errs - r.get("unsteady_samples", 0) >= 0.25 * quiet
     else:
         a["big_loss"] = compared > 0 and bad - unread >= 0.25 * compared
+    a["upper"] = a["upper"] and a["kind"] == "faulty"       # a fake found by old data vanishing, or an unfinished test, has its own text
     a["maybe_fake"] = (a["kind"] == "faulty" and (a["odd_size"] or a["big_loss"] or a["few_tested"] or
                                                 a["errors_from"] is not None)) or \
                       (a["kind"] == "pass" and a["odd_size"])
@@ -467,9 +471,11 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                        "But files take up most of the drive, so only a few percent of the drive is affected as far as this test "
                        "can tell, and failing memory can do that too. " if a["few_tested"] and not a["big_loss"] else
                        "Failing memory can do this too, so it isn’t proof. ")
-                    + ("The test data started " + (f"about {gb(a['upper_at'], 1)} into the drive" if a["upper_at"] else
-                                                   "some way into the drive") + ", so the first part of the drive was "
-                       "not tested; if the drive is a fake, its real memory ends before that point. " if a["upper"] else "")
+                    + (("The test data started about " + gb(a["upper_at"], 1) + " into the drive, so the first part of the "
+                        "drive was not tested; if the drive is a fake, its real memory ends before that point. "
+                        if a["upper_at"] else
+                        "The test could not find out where on the drive its data lay, so the first part of the drive may "
+                        "not have been tested. ") if a["upper"] else "")
                     + "Either way, files on this drive may be damaged or lost.")
         elif a["write_stop"] and quick:
             summ = (f"The {r['checked_samples']} spots that were checked held their test data, but the drive then refused to "
@@ -771,10 +777,14 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
                  f"drive (about {size(r['aliased_sectors'] * 4096)} in all). Files saved to those places could open "
                  "with the wrong contents, or not open at all.")
     if a["upper"]:
-        at = f"about {gb(a['upper_at'], 1)} into the drive" if a["upper_at"] else "some way into the drive"
-        f.append(f"<b>The test data did not start at the beginning of the drive.</b> Windows put it {at}, and none of it "
-                 "was kept. So the part of the drive before that was not tested"
-                 + (f", and if this is a fake, its real memory ends before {gb(a['upper_at'], 1)}." if a["upper_at"] else "."))
+        if a["upper_at"]:
+            f.append(f"<b>The test data did not start at the beginning of the drive.</b> Windows put it about "
+                     f"{gb(a['upper_at'], 1)} into the drive, and none of it was kept. So the part of the drive before "
+                     f"that was not tested, and if this is a fake, its real memory ends before {gb(a['upper_at'], 1)}.")
+        else:
+            f.append("<b>Nothing written was kept, but the test could not find out where on the drive the data lay.</b> "
+                     "It may not have started at the beginning of the drive, so the first part of the drive may not "
+                     "have been tested.")
     if a["early"] and kind in ("fake", "faulty", "not_saving"):
         f.append(f"<b>The test stopped early</b>, after writing {gb(tested)}. Samples showed that much of it could not be "
                  "read back correctly, so the rest of the map is marked as not tested.")
@@ -875,12 +885,12 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
             signs += ("<li><b>A large share of the data was silently lost.</b> Some fakes keep only the newest data, "
                       "up to their real size, and lose the rest.</li>")
         ts = a.get("tail_share")
-        if a["big_loss"] and ts is not None and ts < 0.9 and not quick:
+        if a["big_loss"] and ts is not None and ts < 0.9 and not quick and not by_errors:
             tail = tested - r["first_bad_offset"]
             signs += (f"<li><b>Not quite everything after the first loss was lost.</b> A fake normally loses nearly all "
-                      f"of what is written past its real size. Here {ts * 100:.0f}% of the {gb(tail)} written after the "
+                      f"of what is written past its real size. Here {int(ts * 100)}% of the {gb(tail)} written after the "
                       f"first loss, at about {gb(r.get('first_bad_place') or r['first_bad_offset'], 1)}, was lost and "
-                      f"{size(max(tail * (1 - ts), 0))} survived. That is why this says “possibly fake” rather than "
+                      f"{size(max(tail - r['bad_bytes'], 0))} survived. That is why this says “possibly fake” rather than "
                       "“not genuine”: the pattern is common to fakes, but a failing drive can lose data in a similar "
                       "way.</li>")
         if a["upper"]:

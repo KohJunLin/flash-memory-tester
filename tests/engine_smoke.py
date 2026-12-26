@@ -138,6 +138,7 @@ def run_early(base, behaviour, capacity=0, total=8 * GiB, existing=0, cancel_at=
     """Full test on a large simulated drive. Only remembers which data each 4 MB piece holds, not the data.
     behaviour: healthy | discard | newest | wrap | zone (a bad patch) | dead (nothing can be read back)
     | dying (fine until 2 GiB is written, then nothing is readable)
+    | heal (data past `capacity` reads back wrong while the drive is still being filled, and right afterwards)
     | buffer (keeps the first part, then holds only the newest `keep` bytes it was sent, as the real "2 TB" stick seems to)
     | leaky (keeps the first part, then drops most of what follows but keeps about one piece in eight, scattered, as a real "2 TB" stick
     did: the first 3.42 GB intact, then 88% of the next 1.95 GB lost, with no errors).
@@ -210,6 +211,9 @@ def run_early(base, behaviour, capacity=0, total=8 * GiB, existing=0, cancel_at=
                     raise WinIOError(1117, "The request could not be performed because of an I/O device error")
             if behaviour == "dead" or behaviour == "dying" and top["v"] > 2 * GiB:
                 raise WinIOError(1117, "The request could not be performed because of an I/O device error")
+            if behaviour == "heal" and x >= capacity and top["v"] < total - 128 * MiB:
+                buf.view[:n] = bytes(n)                  # wrong while the drive is being filled, fine once it is full
+                return
             src = held.get(x % capacity if behaviour == "wrap" else x)
             if src is None:
                 buf.view[:n] = bytes(n)
@@ -322,6 +326,11 @@ def early_suite(base):
           a["kind"] == "fake" and not r.stopped_early and wrote == r.planned_bytes and
           abs(a["usable"] - 3 * G // 10) <= 4 * MiB and "The test stopped early" not in html,
           f"{a['label']} {r.stopped_early} {wrote / G:.2f} {a.get('usable')}")
+    # Found in review: with little free space the extra writing reaches the end, and then "samples were lost but all
+    # read back fine afterwards" must still give no clear result, not a pass.
+    r, a, html, wrote = run_early(base, "heal", capacity=G, total=3 * G, tail=4 * G)
+    check("samples lost while filling but fine afterwards, drive filled to the end: no clear result, not a pass",
+          a["kind"] == "incomplete" and "no clear result" in html, f"{a['label']} {r.stopped_early} {r.fatal_error}")
     r, a, html, wrote = run_early(base, "dead", tail=2 * G)
     check("a drive that can't be read stops at once; more writing wouldn't change that", a["label"] == "Faulty" and
           r.stopped_early and wrote <= 0.5 * G, f"{a['label']} {wrote / G:.2f}")
@@ -371,12 +380,52 @@ def early_suite(base):
           "real memory ends before" in html and "real storage ends here" not in html and "Only about" not in html,
           html.count("real memory ends before"))
     check("...and the next step is to unplug, plug in again and repeat the test", "unplug the drive, plug it in again" in html)
+    check("...and the note that the part before the first file was not tested is in the report (it stopped early)",
+          "before the first test file was not tested" in html, "")
+    # Found in review: old data vanishing is proof of a fake wherever the data lies, and then the "upper limit" text
+    # (which says nothing was kept) must not appear next to a "not genuine" verdict.
+    r, a, html, wrote = run_early(base, "newest", capacity=G, cursor=2 * G, in_use=True)
+    check("fake keeping only the newest data, its test data away from the start: still 'not genuine', and no "
+          "'upper limit' text contradicting it", a["kind"] == "fake" and a["displaced"] and not a["upper"] and
+          "did not start at the beginning of the drive" not in html, f"{a['label']} {a['upper']}")
+    # If Windows can't say where the data lay, a real size can't be stated: no 'not genuine'.
+    r, a, html, wrote = run_early(base, "discard", capacity=G)
+    d = r.to_dict()
+    d.update(at_start=False, first_bad_place=None)
+    a2 = report.analyse(d, None)
+    check("data away from the start, place unknown: no capacity is stated, 'faulty, possibly fake'",
+          a2["kind"] == "faulty" and a2["maybe_fake"], f"{a2['label']} {a2.get('usable')}")
+    d2 = r.to_dict()
+    d2.update(at_start=False, first_bad_place=10 * G, first_bad_offset=4096)
+    a3 = report.analyse(d2, None)
+    check("data away from the start and only 4 KB kept before the loss: no size stated, not 'not genuine'",
+          a3["kind"] == "faulty" and a3["maybe_fake"], f"{a3['label']} {a3.get('usable')}")
+    d2.update(first_bad_offset=0, bad_bytes=int(0.5 * d2["tested_bytes"]))
+    a4 = report.analyse(d2, None)
+    check("...and the 'nothing was kept' text only when (nearly) everything was lost", not a4["upper"], a4["upper"])
+    # More cases found in review.
+    r, a, html, wrote = run_early(base, "discard", capacity=G, cursor=G // 2, in_use=True)
+    check("data away from the start, but good data below the loss: 'not genuine', real memory from where the data lay",
+          a["kind"] == "fake" and not a["upper"] and a["usable"] == G and not r.at_start,
+          f"{a['label']} {a['upper']} {a.get('usable')}")
+    r, a, html, wrote = run_early(base, "zone", zone=(0, G), cursor=2 * G, in_use=True, tail=2 * G)
+    check("data away from the start, the first GiB lost and the rest kept: no 'nothing was kept' text",
+          not a["upper"] and "none of it was kept" not in html and "real memory ends before" not in html,
+          f"{a['label']} {a['upper']}")
+    r, a, html, wrote = run_early(base, "dead", cursor=2 * G, in_use=True)
+    check("a drive that can't be read, its data away from the start: plain 'faulty', no claim about real memory",
+          a["label"] == "Faulty" and not a["upper"] and "real memory ends before" not in html, f"{a['label']} {a['upper']}")
+    r, a, html, wrote = run_early(base, "discard", capacity=G)
+    d3 = r.to_dict()
+    d3.pop("at_start")
+    check("a saved result without 'at_start' (older version) is judged as before",
+          report.analyse(d3, None)["kind"] == "fake" and not report.analyse(d3, None)["upper"], "")
     r, a, html, wrote = run_early(base, "healthy", cursor=2 * G, in_use=True)
     check("genuine drive with its data away from the start: passes, no early stop, nothing failed",
           a["label"] == "Passed" and not r.at_start and not r.stopped_early and r.bad_bytes == 0 and
           wrote == r.planned_bytes and r.check_lost == 0, f"{a['label']} {r.stopped_early} {r.bad_bytes}")
-    check("...and the report says the start of the drive was not tested", "before the first test file was not tested" in
-          " ".join(r.notes), r.notes)
+    check("...filled to the end, so nothing was left untested and the report doesn't say the start wasn't",
+          not any("was not tested" in x for x in r.notes), r.notes)
     r, a, html, wrote = run_early(base, "zone", zone=(G // 2, G // 2 + 200 * MiB), cursor=2 * G, in_use=True)
     check("genuine drive with a bad patch and its data away from the start: filled completely, 'faulty', not fake",
           a["label"] == "Faulty" and not r.stopped_early and wrote == r.planned_bytes, f"{a['label']} {r.stopped_early}")

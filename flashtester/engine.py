@@ -466,7 +466,7 @@ class FullTest(_Base):
         self._own_dir = False
         self._stopped: RuntimeError | None = None      # why filling ended early, if it wasn't the drive
         self._lost_spots: set[int] = set()
-        self._first_lost, self._silent_loss = 0, False
+        self._first_lost, self._silent_loss, self._loss_seen = 0, False, False
         try:
             try:
                 # The card may have been swapped, or the letter reused, since the user confirmed.
@@ -531,7 +531,7 @@ class FullTest(_Base):
                 if res.rereads >= SHAKY and not res.bad_bytes and not res.write_errors:
                     raise Shaky(res.rereads)
                 res.notes.append(REREAD_NOTE.format(res.rereads))
-            if res.stopped_early and not res.bad_bytes:
+            if (res.stopped_early or self._loss_seen) and not res.bad_bytes:
                 raise RuntimeError("Data that could not be read while the drive was being filled was fine when it was "
                                    "read again, so the test has no clear result. The connection may be unreliable: "
                                    "try another USB port or card reader and run the test again.")
@@ -772,6 +772,7 @@ class FullTest(_Base):
         stop = gone >= STOP_SHARE * n and gone / n * off >= STOP_BYTES
         if stop:
             res.stopped_early = True
+            self._loss_seen = True               # stays set even if filling then goes on to the end
             # Where the loss began, and whether it was silent: _write() keeps writing a while past it (STOP_TAIL),
             # unless the drive just can't be read (that is a fault, not a fake, and more data won't change it).
             self._first_lost = min(lost | unreadable)
@@ -884,11 +885,6 @@ class FullTest(_Base):
                 idx += 1
                 if may_stop is None and files:
                     may_stop = res.at_start = self._at_start(files[0][0])
-                    if not may_stop and total > CHECK_FIRST:
-                        res.notes.append("Windows did not start writing at the beginning of the free space, so the part "
-                                         "of the drive before the first test file was not tested. If it matters, unplug "
-                                         "the drive, plug it in again and close other programs using it before the next "
-                                         "test.")
                 if stop_at is not None:
                     stop = stop or off >= stop_at          # the drive is known to lose data: just write a little more
                 elif not stop and next_check <= off < 0.9 * total:
@@ -906,6 +902,11 @@ class FullTest(_Base):
                             stop = False
         finally:
             buf.free()
+        if res.at_start is False and total > CHECK_FIRST and off < total:
+            # (Filled to the end, Windows has used the earlier free space too, so everything was tested.)
+            res.notes.append("Windows did not start writing at the beginning of the free space, so the part of the "
+                             "drive before the first test file was not tested. If it matters, unplug the drive, plug "
+                             "it in again and close other programs using it before the next test.")
         if stop_at is not None and (off >= total or res.cancelled):
             res.stopped_early = False             # all the free space was filled after all, or the user stopped it
         res.write_seconds = time.time() - t0
