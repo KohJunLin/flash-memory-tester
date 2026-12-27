@@ -554,6 +554,9 @@ removed. Errors from deleting files on the drive don't include the file's name.
 
 ### Known limitations
 
+- **A genuine drive with one big silent dead area:** if a large drive has one area wider than 4 GiB that silently loses
+  data, the full test stops early and calls it *Not genuine*, because it stops before it can see the good part beyond.
+  This should be very rare. If you doubt such a result, run the test again after unplugging and re-plugging the drive.
 - **Counterfeits with their full capacity** (slow, worn or relabelled memory) are out of scope. The app doesn't
   control the reader, port or PC, so its speed measurements can't be used as evidence, and endurance can't be
   measured without wearing the drive out. The report says that a pass doesn't prove a drive is genuine.

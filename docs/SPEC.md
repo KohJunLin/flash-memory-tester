@@ -269,6 +269,10 @@ These are accepted, not bugs. The full list is in the README under *Known limita
   put back although it was. The saved copy is then kept, so nothing is lost, but the report can call the drive worse
   than it is. (Found in the third review; not fixed, because a fix would have to tell this fake from a drive that
   really fails to store the data.)
+- A genuine large drive with one silent dead area wider than the extra writing after the first loss (`STOP_TAIL`, 4 GiB),
+  found by the full test's early stop, is called "Not genuine": the test stops writing before it can see the good data
+  beyond. This should be very rare, and every fix would soften the verdict of real fakes (decided by the maintainer on
+  2026-12-28: leave it and document it).
 - The exe isn't code-signed, so Windows and antivirus programs may warn about it.
 
 ## 9. Open questions
