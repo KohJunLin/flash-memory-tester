@@ -1939,8 +1939,8 @@ class QuickTest(_Base):
                     raise
 
     def _write(self, buf, p: int):
-        """Write a spot. An error must show three times; once a few spots have failed for good, one try is enough."""
-        tries = 3 if self.res.write_errors < 4 else 1
+        """Write a spot. An error must show three times, however many spots have failed already (V10)."""
+        tries = 3
         for attempt in range(tries):
             try:
                 self.vol.write(buf, p, self.size)

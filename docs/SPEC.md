@@ -158,8 +158,8 @@ README's verdict table and in that function.
 - **V10. One glitch never condemns a drive**, in any phase of either test. A wrong or failed read must show twice
   (`REREAD_MAX`). An error when writing, or when creating or opening a test file, must show three times, also "write-protected".
   If it doesn't, the report mentions it; four or more such cases (`SHAKY`) without a lasting problem give no clear result.
-  One exception, in the quick test: once four spots have had write errors that didn't go away, later spots are written
-  once, not three times, because the drive is faulty anyway.
+  No exception: every spot gets three tries, however many have failed for good already. (A shortcut to one try after four
+  lasting write errors was dropped: a faulty drive's later spots may still be only glitches, and the cost is a few seconds.)
 - **V11. Data that changes isn't a reported error.** Spots that read differently each time (`unsteady`) count as bad, but
   never as errors the drive reported (V4) and never as proof that it isn't saving.
 - **V12. Say what was measured, and no more.** Findings call silent loss "data lost or wrong", not "errors", which the
@@ -196,7 +196,7 @@ These look like things to simplify. Each is there for a reason, often because so
 | D17 | The exe bundles only the icon; build tools are pinned by hash | Smaller download, repeatable build |
 | D18 | The app deletes folders itself instead of with `shutil.rmtree` (`_remove_any`) | `rmtree` joins names from the drive without checking them. A name with a drive letter in it points at the PC |
 | D19 | Windows errors 5, 32 and 33 never count as drive errors in the full test (`NOT_THE_DRIVE`). A test file in use is waited for (`BUSY_*`) | A virus scanner that had a test file open made a good drive "Faulty" |
-| D20 | A write error must show three times, with a pause in between (the quick test writes once after four lasting write errors; see V10) | One glitch must not condemn a drive (V10) |
+| D20 | A write error must show three times, with a pause in between (always three, even after many lasting write errors; see V10) | One glitch must not condemn a drive (V10) |
 | D21 | The quick test saves all spots, then reads them all again | A drive that misreads silently would get wrong data back as its "original". A read straight after another could come from the card reader's own memory, so another spot is read in between. For the same reason, restored spots are all read again at the end |
 | D22 | Wrap-around in the quick test is checked for every smaller size that fits (`_smallest_period`) | The distance found can be several times the real capacity |
 | D23 | A later restore reads at most 8 unreadable spots block by block each time (`SLOW_SPOTS`) | Each failed read can take many seconds. The saved data of the rest is kept for another try |

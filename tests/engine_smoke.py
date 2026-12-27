@@ -1492,7 +1492,7 @@ def review_quick_suite(base, L):
         check(f"wrap-around, {real / 1e9:.1f} GB sold as {claimed / 1e9:.0f} GB: real size exact, data back",
               a["kind"] == "fake" and r.alias_period == real and not dev.damaged_sectors() and not pend, r.alias_period)
 
-    # write errors must show three times, but once four spots have failed for good a spot is written once (V10)
+    # write errors must show three times at every spot, however many spots have failed for good already (V10)
     dev = SimVolume(L)
     rr, ww = dev.read, dev.write
     tries, checking = {}, [False]
@@ -1512,8 +1512,8 @@ def review_quick_suite(base, L):
     dev.writes_seen = dev.restoring = False
     dev.read, dev.write = noting_read, failing_write
     r, a, _ = run_quick(base, dev)
-    check("quick test: a failing write is tried three times, then once after four lasting write errors",
-          set(tries.values()) == {1, 3}, sorted(set(tries.values())))
+    check("quick test: a failing write is tried three times at every spot, also after four lasting write errors",
+          bool(tries) and set(tries.values()) == {3}, sorted(set(tries.values())))
 
     # half the failures are write errors, half read errors, all above one point
     dev = SimVolume(L)
