@@ -119,7 +119,7 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
         # this on the drive itself.) But distances are counted in test data, and existing files lying in between make
         # them shorter. Then much must be lost, and most of what was lost replaced by data from elsewhere.
         a["wrap"] = tested - bad <= 1.02 * (period + r.get("existing_bytes", 0)) and bad >= 0.25 * tested and             r["aliased_sectors"] * 4096 >= 0.5 * bad
-        period = tested - bad
+        period = tested - bad + r.get("existing_bytes", 0)     # like a measured period: the existing files count in it
     # Full test: files already on the card come before the free space that was tested.
     existing = 0 if quick else r.get("existing_bytes", 0)
     a["existing"] = existing
