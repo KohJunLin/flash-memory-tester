@@ -86,11 +86,32 @@ def early(kind):
 
 def early_leaky():
     """The real "2 TB" stick seen with 1.2.2 (its numbers): 5.37 GB written, the first 3.42 GB intact, then 88% of
-    the next 1.95 GB lost without errors, stopped early."""
+    the next 1.95 GB lost without errors, stopped early. 112 pieces came back from the wrong place."""
     r = early("discard")
-    return dict(r, tested_bytes=5_368_709_120, bad_bytes=1_712_816_128, first_bad_offset=3_421_601_792,
-                first_bad_place=3_421_765_632, garbage_sectors=418_104, existing_bytes=163_840, check_spots=80,
-                check_lost=26, check_written=5_368_709_120, checks=5, cells=["partial"] + ["untested"] * 127)
+    return dict(r, tested_bytes=5_368_709_120, bad_bytes=1_715_765_248, first_bad_offset=3_421_601_792,
+                first_bad_place=3_421_765_632, garbage_sectors=418_776, aliased_sectors=112, existing_bytes=163_840,
+                check_spots=80, check_lost=26, check_written=5_368_709_120, checks=5,
+                cells=["partial"] + ["untested"] * 127)
+
+
+def early_long_tail():
+    """The same stick with the new rule: written 4 GiB past the first loss (about 7.7 GB), then 95% of the tail is lost."""
+    tested = 7_710_000_000
+    tail = tested - 3_421_601_792
+    return dict(early_leaky(), tested_bytes=tested, bad_bytes=int(tail * 0.95) // 4096 * 4096,
+                garbage_sectors=int(tail * 0.95) // 4096 - 112, check_written=5_368_709_120)
+
+
+def early_away():
+    """The same stick with a damaged file system: Windows put every new file 10 GiB in, none of it was kept. Stopped early."""
+    r = early("discard")
+    tested = 1_610_612_736
+    return dict(r, tested_bytes=tested, bad_bytes=tested, first_bad_offset=0, first_bad_place=10_737_451_008,
+                at_start=False, garbage_sectors=tested // 4096, existing_bytes=163_840, checks=2, check_spots=128,
+                check_lost=128, check_written=tested, cells=["bad"] + ["untested"] * 127,
+                notes=["Windows did not start writing at the beginning of the free space, so the part of the drive "
+                       "before the first test file was not tested. If it matters, unplug the drive, plug it in again and "
+                       "close other programs using it before the next test."])
 
 
 def full_wrap():
@@ -234,6 +255,8 @@ if __name__ == "__main__":
                                 ("early", early("discard"), "NoName 2TB", 2000),
                                 ("earlynewest", early("newest"), "NoName 2TB newest", 2000),
                                 ("earlyleaky", early_leaky(), "NoName 2TB leaky", 2000),
+                                ("earlylongtail", early_long_tail(), "NoName 2TB long tail", 2000),
+                                ("earlyaway", early_away(), "NoName 2TB away", 2000),
                                 ("wrap", full_wrap(), "NoName Ultra", 32),
                                 ("partial", partial_pass(), "Raspberry Pi card", 32),
                                 ("disconnected", disconnected(), "SanDisk Ultra", 32),

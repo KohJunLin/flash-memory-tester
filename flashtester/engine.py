@@ -54,6 +54,7 @@ CHECK_SPOTS = 128                      # at most this many spots per check...
 CHECK_SIZE = 1024 * 1024               # ...of this size
 STOP_SHARE = 0.25                      # stop filling when at least this share is gone...
 STOP_BYTES = 1024 * 1024 * 1024        # ...and at least this much (a small bad patch must not end the test)
+STOP_TAIL = 4 * 1024 * 1024 * 1024     # once that is true, keep writing until this much is written past the first loss
 START_SLACK = 64 * 1024 * 1024         # test data this close to the start of the free space counts as at the start
 
 ERROR_ACCESS_DENIED = 5
@@ -465,6 +466,7 @@ class FullTest(_Base):
         self._own_dir = False
         self._stopped: RuntimeError | None = None      # why filling ended early, if it wasn't the drive
         self._lost_spots: set[int] = set()
+        self._first_lost, self._silent_loss, self._loss_seen = 0, False, False
         try:
             try:
                 # The card may have been swapped, or the letter reused, since the user confirmed.
@@ -529,7 +531,7 @@ class FullTest(_Base):
                 if res.rereads >= SHAKY and not res.bad_bytes and not res.write_errors:
                     raise Shaky(res.rereads)
                 res.notes.append(REREAD_NOTE.format(res.rereads))
-            if res.stopped_early and not res.bad_bytes:
+            if (res.stopped_early or self._loss_seen) and not res.bad_bytes:
                 raise RuntimeError("Data that could not be read while the drive was being filled was fine when it was "
                                    "read again, so the test has no clear result. The connection may be unreliable: "
                                    "try another USB port or card reader and run the test again.")
@@ -771,6 +773,11 @@ class FullTest(_Base):
         stop = gone >= STOP_SHARE * n and gone / n * off >= STOP_BYTES
         if stop:
             res.stopped_early = True
+            self._loss_seen = True               # stays set even if filling then goes on to the end
+            # Where the loss began, and whether it was silent: _write() keeps writing a while past it (STOP_TAIL),
+            # unless the drive just can't be read (that is a fault, not a fake, and more data won't change it).
+            self._first_lost = min(lost | unreadable)
+            self._silent_loss = len(lost) > len(unreadable)
             # Was it there before, and did the oldest data go first? Then the drive is making room for new
             # data: its memory is full. Failing memory doesn't lose data in the order it was written.
             oldest = sorted(good | lost | unreadable)[:len(lost)]
@@ -810,6 +817,7 @@ class FullTest(_Base):
         self._seen_good: set[int] = set()
         next_check = CHECK_FIRST
         may_stop = None                       # only known once the first file is written
+        stop_at = None                        # once much is lost: write until this much has been written
         self.phase("Writing test data", total)
         t0 = time.time()
         last_cell = -1
@@ -878,17 +886,30 @@ class FullTest(_Base):
                 idx += 1
                 if may_stop is None and files:
                     may_stop = res.at_start = self._at_start(files[0][0])
-                    if not may_stop and total > CHECK_FIRST:
-                        res.notes.append("Windows did not start writing at the beginning of the free space, so the "
-                                         "test could not stop early. If it took long, unplug the drive, plug it in "
-                                         "again and close other programs using it before the next test.")
-                if may_stop and not stop and next_check <= off < 0.9 * total:
+                if stop_at is not None:
+                    stop = stop or off >= stop_at          # the drive is known to lose data: just write a little more
+                elif not stop and next_check <= off < 0.9 * total:
+                    # Checked wherever Windows put the data: a drive that keeps everything loses nothing here, and
+                    # one that loses data does so whether or not the data lies at the start of the free space.
                     tc = time.time()
                     stop = self._check_so_far(files, off, pat)
                     t0 += time.time() - tc            # not part of the write speed
                     next_check = off * (CHECK_GROWTH_LOSS if res.check_lost else CHECK_GROWTH)
+                    if stop and self._silent_loss and not self.cancel.is_set():
+                        # A fake's missing memory shows best from a long run of lost data, and a few surviving
+                        # pieces (such as the newest) hide in a short one: write a good deal more past the loss.
+                        stop_at = min(self._first_lost + STOP_TAIL, total)
+                        if off < stop_at:
+                            stop = False
         finally:
             buf.free()
+        if res.at_start is False and total > CHECK_FIRST and off < total:
+            # (Filled to the end, Windows has used the earlier free space too, so everything was tested.)
+            res.notes.append("Windows did not start writing at the beginning of the free space, so the part of the "
+                             "drive before the first test file was not tested. If it matters, unplug the drive, plug "
+                             "it in again and close other programs using it before the next test.")
+        if stop_at is not None and (off >= total or res.cancelled):
+            res.stopped_early = False             # all the free space was filled after all, or the user stopped it
         res.write_seconds = time.time() - t0
         res.write_speed = off / res.write_seconds if res.write_seconds else 0
         return files      # cells past the last write stay "untested"
