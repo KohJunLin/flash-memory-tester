@@ -135,7 +135,9 @@ README's verdict table and in that function.
 - **V1. "Not genuine" is an accusation** that people take to sellers. Use it only with evidence of missing memory.
   A suspicious size, the brand or the speed is never enough. Nor is one misplaced block: wrap-around counts only if the
   rest of the drive fits it (`_wraps`, and in the full test no more survived than such a fake could hold, allowing for
-  existing files that lie in between).
+  existing files that lie in between, and the misplaced blocks make up at least half of what was lost; a handful among
+  much else gives no wrap-around and no size). Likewise the report says earlier data "was overwritten" only when
+  misplaced blocks are at least half of the loss, not when there are merely some.
 - **V2. An unfinished test can never read as a pass**, even if the error had no message.
 - **V3. Problems that aren't the drive's fault never count against it**, while reading as well as writing: unplugged, blocked by security software or a
   policy, in use, the PC's disk full, or (full test) space taken by something else. What was written before that is still
@@ -145,7 +147,8 @@ README's verdict table and in that function.
   "Faulty, possibly fake", because some fakes may report errors above their real capacity.
 - **V5. Failures only in the last few percent are a fault**, not fake capacity. That means of the drive as well as of what
   was tested: on a nearly full drive, little is tested. But then a fake couldn't have lost more either, so below 25%
-  tested the report says "possibly fake" and doesn't rule one out.
+  tested the report says "possibly fake" and doesn't rule one out. After an early stop this still holds: what counts is
+  how much of the free space the plan still had to write after the first loss, not only what was written.
 - **V6. Samples alone never decide a full test.** After stopping early, it reads back everything it wrote. If that finds
   nothing wrong, there is no verdict. Old data seen disappearing (`displaced`) must be missing in that full read too.
 - **V7. Stopping early can only show that a drive is bad.** A drive can pass only if all its free space was filled and
@@ -266,6 +269,10 @@ These are accepted, not bugs. The full list is in the README under *Known limita
   put back although it was. The saved copy is then kept, so nothing is lost, but the report can call the drive worse
   than it is. (Found in the third review; not fixed, because a fix would have to tell this fake from a drive that
   really fails to store the data.)
+- A genuine large drive with one silent dead area wider than the extra writing after the first loss (`STOP_TAIL`, 4 GiB),
+  found by the full test's early stop, is called "Not genuine": the test stops writing before it can see the good data
+  beyond. This should be very rare, and every fix would soften the verdict of real fakes (decided by the maintainer on
+  2026-12-28: leave it and document it).
 - The exe isn't code-signed, so Windows and antivirus programs may warn about it.
 
 ## 9. Open questions

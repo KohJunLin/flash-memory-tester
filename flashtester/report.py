@@ -114,6 +114,13 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
     period = r.get("alias_period")
     space = part_len or d.get("total") or reported
     a["wrap"] = bool(period) and r.get("aliased_sectors", 0) > 0 and period < space * 0.97
+    if not quick and a["wrap"]:
+        # A handful of misplaced blocks among much lost data is no wrap-around, and gives no real size (V1, V8).
+        # Files that couldn't be read are not silent loss (common with wrap-around fakes), so they don't count here;
+        # and a tiny loss is never enough.
+        silent = max(bad - r.get("read_errors", 0) * 4 * 2**20, 0)
+        if r["aliased_sectors"] * 4096 < 0.5 * silent or r["aliased_sectors"] * 4096 < 0.01 * tested:
+            a["wrap"] = False
     if not quick and a["wrap"] and tested - bad > 1.02 * period:
         # More survived than such a fake could hold: a few misplaced blocks, not wrap-around. (The quick test checks
         # this on the drive itself.) But distances are counted in test data, and existing files lying in between make
@@ -203,7 +210,13 @@ def analyse(r: dict, claimed_gb: float | None) -> dict:
             tail = tested - fb
             # A fake stores its first part correctly, so failures must start after a working area.
             # Nor is it a fake if only a few percent of the drive is lost, however little free space was tested.
-            small = tail < 0.03 * space and not early
+            # (After an early stop the drive's end wasn't tested: what lies beyond is what the plan still had to write.)
+            # (Only where silent loss is the main loss: with read errors the old reading stays, and so does its wording.)
+            if not early:
+                small = tail < 0.03 * space
+            else:
+                small = bool(r.get("planned_bytes")) and unread <= 0.5 * bad and \
+                    max(r["planned_bytes"] - fb, tail) < 0.03 * space
             fake = bad >= 0.9 * tail and bad >= 0.01 * tested and 0 < fb < 0.97 * tested and not small
             tail_lost = small and bad >= 0.9 * tail and fb > 0
             # With so little free space, a fake couldn't have lost more either.
@@ -788,10 +801,14 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     if a["early"] and kind in ("fake", "faulty", "not_saving"):
         f.append(f"<b>The test stopped early</b>, after writing {gb(tested)}. Samples showed that much of it could not be "
                  "read back correctly, so the rest of the map is marked as not tested.")
+    # Mixed-up blocks are the main loss only if they make up half of it; a few among much else say nothing about
+    # whether earlier data survived.
+    mixed_up = r["aliased_sectors"] > 0 and \
+        r["aliased_sectors"] * 4096 >= 0.5 * max(r["bad_bytes"] - r.get("read_errors", 0) * 4 * 2**20, 0)
     if kind == "fake" and not quick and not a["wrap"] and not a["displaced"]:
         f.append("<b>Earlier data survived.</b> The working area stayed intact after "
                  + ("more data was written." if a["early"] else "the rest of the drive was filled.")
-                 if r["aliased_sectors"] == 0 else
+                 if not mixed_up else
                  "<b>Earlier data was overwritten</b> as the drive filled up.")
     if a["partial"] and kind != "partial_pass":
         f.append(f"<b>Only part of the drive was tested:</b> this drive letter covers {gb(a['part_len'])} of the "
@@ -815,7 +832,7 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     elif a["displaced"] and kind == "fake" and a["has_existing"]:
         f.append("<b>Your existing files may be damaged or gone</b>, because older data is lost first. Check the "
                  "important ones.")
-    elif kind == "fake" and not quick and a["has_existing"] and r["aliased_sectors"] == 0:
+    elif kind == "fake" and not quick and a["has_existing"] and not mixed_up:
         if a["files_beyond"]:
             part = "Nearly all" if a["files_beyond"] > 0.95 * a["existing"] else f"About {gb(a['files_beyond'])}"
             f.append(f"<b>Some of your existing files are probably damaged.</b> {part} of the {gb(a['existing'])} they "
