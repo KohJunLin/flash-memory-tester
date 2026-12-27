@@ -444,6 +444,65 @@ def early_suite(base):
     r, a, html, wrote = run_early(base, "healthy", total=200 * MiB)
     check("small drive: no checks, passes", a["label"] == "Passed" and r.checks == 0, f"{a['label']} {r.checks}")
 
+    # Found in review, fixed afterwards: a handful of misplaced blocks among much lost data is no wrap-around, and
+    # must not give a "real size" (V1, V8); nor may it change what the report says about earlier data and existing files.
+    r, a, html, wrote = run_early(base, "discard", capacity=G, existing=2 * G)
+    d = r.to_dict()
+    bad = d["bad_bytes"]
+    for n, wrap in ((3, False), (112, False), (bad // 4096, True)):
+        a2 = report.analyse(dict(d, alias_period=G + 2 * G, aliased_sectors=n), None)
+        check(f"{n} misplaced blocks among {bad / MiB:.0f} MiB lost: wrap-around is {wrap}", a2["wrap"] is wrap,
+              f"{a2['label']} wrap={a2['wrap']}")
+    a2 = report.analyse(dict(d, alias_period=G + 2 * G, aliased_sectors=112), None)
+    h2 = report.build_html(dict(d, alias_period=G + 2 * G, aliased_sectors=112), "Sim", 8)
+    check("...a few misplaced blocks: still 'not genuine', real memory as measured, not the 'period'",
+          a2["kind"] == "fake" and a2["usable"] == 3 * G, f"{a2['label']} {a2['usable']}")
+    check("...the report says earlier data survived, and warns about the existing files",
+          "Earlier data survived" in h2 and "Earlier data was overwritten" not in h2 and "existing files" in h2)
+    h3 = report.build_html(dict(d, aliased_sectors=bad // 4096), "Sim", 8)
+    check("...but when the mixed-up blocks are most of the loss, it says earlier data was overwritten",
+          "Earlier data was overwritten" in h3 and "Earlier data survived" not in h3)
+
+    # Found in review, fixed afterwards: a nearly full drive (files fill most of it) whose last bit of free space
+    # fails is a few percent of the drive however early the test stopped (4 GiB written past the first loss).
+    r, a, html, wrote = run_early(base, "discard", capacity=G)
+    d = r.to_dict()
+    big = 256 * 10**9
+    tail = 4 * 2**30
+    end = dict(d, drive=dict(d["drive"], total=big, partition_length=big, disk_size=big + 2**20), stopped_early=True,
+               first_bad_offset=100 * 10**9, tested_bytes=100 * 10**9 + tail, bad_bytes=tail, first_bad_place=250 * 10**9,
+               planned_bytes=105 * 10**9, at_start=True, existing_bytes=150 * 10**9, aliased_sectors=0, alias_period=None,
+               displaced=False)
+    a2 = report.analyse(end, None)
+    check("nearly full drive, the last 5 GB of its free space lost, stopped early: not 'not genuine'",
+          a2["kind"] == "faulty", f"{a2['label']}")
+    a3 = report.analyse(dict(end, planned_bytes=2 * 10**12), None)
+    check("...but the same loss with most of the drive still to be written is 'not genuine'", a3["kind"] == "fake",
+          f"{a3['label']}")
+    # Found by the Opus review: read errors, a tiny loss and old results must not be judged by the new rules.
+    a4 = report.analyse(dict(end, read_errors=int(tail // (4 * 2**20)), bad_bytes=tail), None)
+    check("...but the same loss as read errors (not silent loss): the old reading stays, 'possibly fake' with errors",
+          a4["kind"] != "faulty" or a4["maybe_fake"] or a4["errors_from"] is not None, f"{a4['label']} {a4['errors_from']}")
+    old = dict(end); old.pop("planned_bytes")
+    check("...an old result without planned_bytes is judged as before (no new rule)", report.analyse(old, None)["kind"] == "fake")
+    # wrap-around: unreadable files are not silent loss, so they don't hide a real wrap-around; a tiny loss is none
+    r, a, html, wrote = run_early(base, "discard", capacity=G, existing=2 * G)
+    d = r.to_dict()
+    bad = d["bad_bytes"]
+    blocks = bad // 4096
+    wr = dict(d, alias_period=3 * G, aliased_sectors=blocks // 2, read_errors=blocks * 4096 // 2 // (4 * MiB))
+    check("wrap-around where half the lost data was unreadable files and the rest all misplaced: still wrap-around",
+          report.analyse(wr, None)["wrap"], "")
+    # Found by the second review: unreadable files must not supply the 1%, five misplaced blocks are no wrap-around
+    five = dict(d, tested_bytes=62 * 10**9, bad_bytes=25 * 10**9, read_errors=5960, aliased_sectors=5, alias_period=40 * 10**9,
+                first_bad_offset=3 * 10**9, stopped_early=False, planned_bytes=62 * 10**9, existing_bytes=0,
+                drive=dict(d["drive"], total=64 * 10**9, partition_length=64 * 10**9, disk_size=64 * 10**9))
+    a5 = report.analyse(five, None)
+    check("five misplaced blocks among 25 GB of read errors: not wrap-around, no invented size",
+          not a5["wrap"] and a5["kind"] != "fake" or a5["usable"] != 40 * 10**9, f"{a5['label']} {a5.get('usable')}")
+    check("wrap-around claimed for a loss under 1% of what was tested: no",
+          not report.analyse(dict(d, bad_bytes=4096 * 20, aliased_sectors=20, alias_period=3 * G), None)["wrap"], "")
+
 
 def link_suite(base):
     print("Links on the card")
