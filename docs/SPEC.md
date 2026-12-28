@@ -237,6 +237,8 @@ can't show how Windows or a real controller behaves: D5, D10 and D15 were all fo
 | The same stick, new rules, empty and freshly formatted | Full test: wrote 4 GiB past the first loss (8.6 GB in all, 27 minutes), 99.99% of the tail lost, "Not genuine", 3.42 GB. Earlier runs had left a few surviving blocks at the end of the data; this one had none |
 | The same stick with 1.5 GiB of files on it (new rules) | Full test: Windows put the test data at 2 GiB, not at the start, yet the loss was found, "Not genuine", 3.42 GB (same place as the empty runs), 6.4 GB written, 20 minutes; the files read back identical afterwards (SHA-256) and the test folder was removed |
 | The same stick before it was reformatted, test data placed 10.7 GB in by a damaged file system | Not stopped early (old rule), stopped by hand after 121 GB; with the new rule it is only simulated |
+| The same stick, empty (post-PR 7 code, from Python), then with 1.5 GB of files | Full test with the files: Windows put the test data away from the start, 6.4 GB written, "Not genuine", 3.42 GB, files identical afterwards, test folder removed |
+| The same stick, with 1.5 GB of files (1.2.2 code after PR 7, built exe, from a clean clone of main) | Quick test through the window: "Not genuine", about 4.1 GB, no write errors, files identical afterwards; 92 spots past the real memory could not be put back, the saved copy was deleted with the maintainer's OK |
 | Security software blocking the quick test (also with the built 1.2.2 exe) | Stopped without changing anything, and the report said why. With 1.2.2, the last-opened date of a Windows system file differed afterwards, in a part the test doesn't write to; Windows had most likely updated it |
 
 **Not yet tested on real hardware:**
@@ -276,6 +278,9 @@ These are accepted, not bugs. The full list is in the README under *Known limita
   found by the full test's early stop, is called "Not genuine": the test stops writing before it can see the good data
   beyond. This should be very rare, and every fix would soften the verdict of real fakes (decided by the maintainer on
   2026-12-28: leave it and document it).
+- A drive that refuses every write takes about three times as long to test as before (three tries at every write,
+  and at every restore; V10). It is bounded and can be cancelled between spots. A stop after a long unbroken run of
+  failed spots would shorten it, but changes a test rule, so it is left for the maintainer.
 - The exe isn't code-signed, so Windows and antivirus programs may warn about it.
 
 ## 9. Open questions
