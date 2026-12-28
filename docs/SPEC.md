@@ -162,7 +162,10 @@ README's verdict table and in that function.
   (`REREAD_MAX`). An error when writing, or when creating or opening a test file, must show three times, also "write-protected".
   If it doesn't, the report mentions it; four or more such cases (`SHAKY`) without a lasting problem give no clear result.
   No exception: every spot gets three tries, however many have failed for good already. (A shortcut to one try after four
-  lasting write errors was dropped: a faulty drive's later spots may still be only glitches, and the cost is a few seconds.)
+  lasting write errors was dropped: a faulty drive's later spots may still be only glitches. The cost: a drive that
+  refuses every write takes about three times as long, up to roughly 8 minutes of pauses in the quick test, plus however
+  long each failed write takes.) The restore of the saved data tries just as often (three times at every spot), or a
+  flaky drive could take the test data and refuse the original back.
 - **V11. Data that changes isn't a reported error.** Spots that read differently each time (`unsteady`) count as bad, but
   never as errors the drive reported (V4) and never as proof that it isn't saving.
 - **V12. Say what was measured, and no more.** Findings call silent loss "data lost or wrong", not "errors", which the

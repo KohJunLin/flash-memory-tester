@@ -417,7 +417,7 @@ real capacity.
   confirmation says to copy them first.
 - A piece that reads back wrong, or not at all, is read again. If the second read is right, it counts as good and the
   report mentions it. (Once 64 pieces have failed twice, the rest are read once.) An error when writing, or when creating
-  or opening a test file, must show three times, at every spot, however many have failed already. With four or more problems that went away and no lasting one, there is
+  or opening a test file, must show three times, at every spot, however many have failed already. Putting the saved data back tries just as often. With four or more problems that went away and no lasting one, there is
   no clear result.
 - A drive that takes data and then says it is write-protected is *Faulty*: failing drives lock themselves. What was
   written is still checked.

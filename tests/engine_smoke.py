@@ -1477,6 +1477,8 @@ def review_quick_suite(base, L):
     """Quick-test and restore problems found by the first independent review (1.2.1)."""
     print("Quick test: fixes from the 1.2.1 review")
     size = engine.QUICK_SAMPLE_SIZE
+    saved_retry_wait = engine.RETRY_WAIT
+    engine.RETRY_WAIT = 0.01                  # the pauses between tries are real time: keep the suite fast
 
     # the drive stops storing anything (silently) before the later restore
     dev, meta = kept_backup(base, L)
@@ -1573,6 +1575,35 @@ def review_quick_suite(base, L):
     r, a, _ = run_quick(base, dev)
     check("quick test: a failing write is tried three times at every spot, also after four lasting write errors",
           bool(tries) and set(tries.values()) == {3}, sorted(set(tries.values())))
+
+    # Found by the 1.2.3 review: the restore must try as often as the test writes (three times at every spot), also
+    # after four spots refused their data, or a flaky drive keeps the user's data off the drive.
+    dev = SimVolume(L)
+    ww, rr = dev.write, dev.read
+    seen, att, phase = [], {}, {"restoring": False}
+
+    def noting_read2(buf, pos, k):
+        phase["restoring"] = phase["restoring"] or (dev.writes_seen2 and k == size)
+        rr(buf, pos, k)
+
+    def flaky_write(buf, pos, k):
+        if k == size:
+            dev.writes_seen2 = True
+            if not phase["restoring"]:
+                seen.append(pos)
+            else:
+                dead = sorted(set(seen))[-4:]
+                att[pos] = att.get(pos, 0) + 1
+                if pos in dead or att[pos] == 1:         # the top four never take it back; the rest only on the second try
+                    raise WinIOError(1117, "simulated")
+        ww(buf, pos, k)
+    dev.writes_seen2 = False
+    dev.read, dev.write = noting_read2, flaky_write
+    r, a, pend = run_quick(base, dev)
+    dead = sorted(set(seen))[-4:]
+    stray = [q for q in dev.damaged_sectors() if not any(d <= q * 4096 < d + size for d in dead)]
+    check("restore: a flaky drive (second try works) gets every spot back except the four that never take data",
+          bool(seen) and len(dead) == 4 and not stray, f"{len(stray)} damaged sectors outside the dead spots")
 
     # half the failures are write errors, half read errors, all above one point
     dev = SimVolume(L)
@@ -1679,6 +1710,7 @@ def review_quick_suite(base, L):
         engine.Handle = real_handle
     check("drive in use: never dismounted", order and refused and winio.FSCTL_DISMOUNT_VOLUME not in calls and
           calls[-1] == "close")
+    engine.RETRY_WAIT = saved_retry_wait
 
 
 def window_suite(base, L):

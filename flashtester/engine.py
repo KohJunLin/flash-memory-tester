@@ -2144,7 +2144,7 @@ class QuickTest(_Base):
             if i not in self._touched:
                 continue
             st = _put_back(vol, buf, chk, pos[i], data[i])
-            for _ in range(2 if refused < 4 else 0):
+            for _ in range(2):                    # three tries at every spot, like the test writes (V10)
                 if st != "refused" or not vol.alive():
                     break
                 time.sleep(RETRY_WAIT)
