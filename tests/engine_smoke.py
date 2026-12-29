@@ -408,6 +408,12 @@ def early_suite(base):
     check("data away from the start, but good data below the loss: 'not genuine', real memory from where the data lay",
           a["kind"] == "fake" and not a["upper"] and a["usable"] == G and not r.at_start,
           f"{a['label']} {a['upper']} {a.get('usable')}")
+    # Found on the real "2 TB" stick (1.2.3 exe): "The first 3.42 GB works. Every block ... read back" overclaimed, as the
+    # first 2.1 GB of the drive, before the first test file, was never tested (V8, V13).
+    check("...the report says where the tested data began and that the part before it was not tested, not 'the first X works'",
+          "Real storage ends at about" in html and "were not tested" in html and
+          "Every block in this area read back exactly as written" not in html and "The first 1.00 GB works" not in html,
+          "")
     r, a, html, wrote = run_early(base, "zone", zone=(0, G), cursor=2 * G, in_use=True, tail=2 * G)
     check("data away from the start, the first GiB lost and the rest kept: no 'nothing was kept' text",
           not a["upper"] and "none of it was kept" not in html and "real memory ends before" not in html,
