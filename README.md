@@ -597,7 +597,7 @@ removed. Errors from deleting files on the drive don't include the file's name.
   7 minutes, and the card was bit-for-bit identical after the quick test. With 1.2.2, the
   built exe gave the same results on that card. It also caught the fake 32 GB card again: the quick test took 2.5 minutes and
   left the first 4.2 GB, which really stores data, as it was; the full test stopped early and gave the
-  right capacity in 16.5 minutes. How it handles errors, retries and drives that fail part-way has been
+  right capacity in 16.5 minutes. With 1.2.3, the built exe ran two full tests on a fake "2 TB" stick (about 3.42 GB of real memory) with test files on it; both said "Not genuine", 3.42 GB, and the files were identical afterwards. A 1.2.3 quick test on a genuine 31.46 GB stick passed with no errors, but the stick was very slow (about 0.6 MB/s) and already held files that wouldn't open, so it shows nothing about whether files survive. How it handles errors, retries and drives that fail part-way has been
   checked in simulation only. Fakes
   that keep only the newest data have been checked in simulation only. The "could not run" report was produced for real when security software blocked the
   quick test; the HTML fallback and the other error cases have been checked in simulation only.

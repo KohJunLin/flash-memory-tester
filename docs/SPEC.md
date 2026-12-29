@@ -243,6 +243,8 @@ can't show how Windows or a real controller behaves: D5, D10 and D15 were all fo
 | The same stick before it was reformatted, test data placed 10.7 GB in by a damaged file system | Not stopped early (old rule), stopped by hand after 121 GB; with the new rule it is only simulated |
 | The same stick, empty (post-PR 7 code, from Python), then with 1.5 GB of files | Full test with the files: Windows put the test data away from the start, 6.4 GB written, "Not genuine", 3.42 GB, files identical afterwards, test folder removed |
 | The same stick, with 1.5 GB of files (1.2.2 code after PR 7, built exe, from a clean clone of main) | Quick test through the window: "Not genuine", about 4.1 GB, no write errors, files identical afterwards; 92 spots past the real memory could not be put back, the saved copy was deleted with the maintainer's OK |
+| The same stick, with test files on it (1.2.3, built exe, two full tests on 29 December: one before PR 9, one from the final clean-clone build) | Both: "Not genuine", 3.42 GB; the files read back identical afterwards |
+| Genuine 31.46 GB stick, 1.2.3 quick test (run from the exe or from Python, the report doesn't say which) | Passed, 256 of 256 spots, about 16 minutes, writes about 0.6 MB/s, no errors. The stick already held files that wouldn't open, so this is no evidence that files survive the test |
 | Security software blocking the quick test (also with the built 1.2.2 exe) | Stopped without changing anything, and the report said why. With 1.2.2, the last-opened date of a Windows system file differed afterwards, in a part the test doesn't write to; Windows had most likely updated it |
 
 **Not yet tested on real hardware:**
@@ -252,7 +254,7 @@ can't show how Windows or a real controller behaves: D5, D10 and D15 were all fo
 - fakes that keep only the newest data, or fill as they are written to
 - the HTML fallback in its current form, and most error cases
 - the full test's "upper limit" result (V13) on a real drive, and a disconnect or write error during the extra writing past the first loss (both only simulated or untested)
-- the built exe with these changes (only the Python code was run)
+- the built 1.2.3 exe on a genuine card or stick that is not slow, with the not-at-start wording (V13a) and the three-tries restore; the fake 2 TB stick was tested with it, but only that one fake
 - changes since 1.2.1 that a healthy card doesn't exercise: file names Windows doesn't allow, test files blocked or in use, running out of space,
   repeated write or read errors, a drive that locks itself part-way in either test, cancelling or swapping while deleting, and the stricter rules for keeping and restoring saved data
 
