@@ -39,7 +39,7 @@ or lower-quality memory, and those can pass. See [What a pass doesn't tell you](
   <em>A full test of a fake 32 GB card under way: green sections store data, red ones lose it.</em>
 </p>
 
-Version 1.2.2.
+Version 1.2.3.
 
 ---
 
@@ -554,6 +554,9 @@ removed. Errors from deleting files on the drive don't include the file's name.
 
 ### Known limitations
 
+- **A drive that refuses every write is slow to test:** each failed write is tried three times, so the quick test of
+  such a drive takes about three times as long as before (roughly half an hour if each failed write takes a second;
+  much longer if the drive takes tens of seconds to answer). It can be cancelled between spots.
 - **A genuine drive with one big silent dead area:** if a large drive has one area wider than 4 GiB that silently loses
   data, the full test stops early and calls it *Not genuine*, because it stops before it can see the good part beyond.
   This should be very rare. If you doubt such a result, run the test again after unplugging and re-plugging the drive.
