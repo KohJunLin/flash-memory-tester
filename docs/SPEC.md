@@ -173,6 +173,10 @@ README's verdict table and in that function.
   on the drive, because most of the drive wasn't tested. "Not genuine" gives the share of the reported size as "less than
   1%" rather than "about 0%". A suspiciously round size is listed among the signs in a full test's "possibly fake" verdict
   too, but it never decides a verdict (V1).
+- **V13a. A "Not genuine" report never says "the first X works" or "every block read back" about a part that wasn't
+  tested.** If `at_start` is False it says where the tested data began and that the part before it was not tested (and
+  when that isn't known well enough, only that the first part was not tested). The verdict is unaffected: it comes from
+  where the first lost data lay. Headline and capacity tile still state the real storage as an upper limit.
 - **V13. Data that didn't start at the beginning proves nothing about the part before it.** In the full test, if Windows
   put the test data away from the start of the free space and nothing was kept from the first byte on, only an upper
   limit is known. The label is "Faulty, possibly fake", and the report says the first part wasn't tested and gives no capacity.

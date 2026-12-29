@@ -114,6 +114,18 @@ def early_away():
                        "close other programs using it before the next test."])
 
 
+def early_away_fake():
+    """The real "2 TB" stick with the 1.2.3 exe: its test data started 2.1 GB in; the loss was found at 3.42 GB."""
+    r = early_long_tail()
+    tested = 6_442_450_944
+    return dict(r, tested_bytes=tested, bad_bytes=5_171_412_992, first_bad_offset=1_270_251_520,
+                first_bad_place=3_417_767_936, at_start=False, aliased_sectors=224, existing_bytes=1_610_809_344,
+                cells=["partial"] + ["untested"] * 127,
+                notes=["Windows did not start writing at the beginning of the free space, so the part of the drive "
+                       "before the first test file was not tested. If it matters, unplug the drive, plug it in again and "
+                       "close other programs using it before the next test."])
+
+
 def full_wrap():
     """A 32 GB fake with 4 GiB of real memory that wraps around: only the last 4 GiB written survive."""
     period = 4 * 2**30
@@ -257,6 +269,7 @@ if __name__ == "__main__":
                                 ("earlyleaky", early_leaky(), "NoName 2TB leaky", 2000),
                                 ("earlylongtail", early_long_tail(), "NoName 2TB long tail", 2000),
                                 ("earlyaway", early_away(), "NoName 2TB away", 2000),
+                                ("earlyawayfake", early_away_fake(), "NoName 2TB away fake", 2000),
                                 ("wrap", full_wrap(), "NoName Ultra", 32),
                                 ("partial", partial_pass(), "Raspberry Pi card", 32),
                                 ("disconnected", disconnected(), "SanDisk Ultra", 32),
