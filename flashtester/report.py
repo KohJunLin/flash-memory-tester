@@ -742,14 +742,19 @@ def build_html(r: dict, brand: str = "", claimed_gb: float | None = None) -> str
     elif kind == "fake" and not quick and a["has_existing"]:
         f.append(f"<b>Existing files take up {gb(a['existing'])}</b> and were not tested. In the free space, the "
                  f"first {gb(r['first_bad_offset'])} of test data was stored correctly. Real storage ends at about "
-                 f"{gb(a['usable'], 1)} from the start of the drive.")
-    elif kind == "fake" and not quick and a["not_at_start"] and r.get("first_bad_place") is not None \
-            and r["first_bad_place"] > r["first_bad_offset"] > 0:
+                 f"{gb(a['usable'], 1)} from the start of the drive."
+                 + (" The part of the drive before the test data started was not tested." if a["not_at_start"] else ""))
+    elif kind == "fake" and not quick and a["not_at_start"] and not a["displaced"]:
         # The test data didn't start at the start of the drive: only the part from there on was tested (V8, V13).
-        begin = r["first_bad_place"] - r["first_bad_offset"]
-        f.append(f"<b>Real storage ends at about {gb(a['usable'], 1)}.</b> The test data written from about {gb(begin, 1)} "
-                 f"on the drive read back exactly as written, up to there ({gb(r['first_bad_offset'])} of it). The first "
-                 f"{gb(begin, 1)} of the drive were not tested.")
+        place, off = r.get("first_bad_place"), r.get("first_bad_offset") or 0
+        begin = (place - off) if place is not None and off > 0 and 0 < place <= reported else 0
+        if begin >= 64 * 2**20 and place > off:
+            f.append(f"<b>Real storage ends at about {gb(a['usable'], 1)}.</b> The test data written from about "
+                     f"{gb(begin, 1)} on the drive read back exactly as written, up to there ({gb(off)} of it). The "
+                     f"first {gb(begin, 1)} of the drive were not tested.")
+        else:       # where the data began isn't known well enough to say how much was tested
+            f.append(f"<b>Real storage ends at about {gb(a['usable'], 1)}.</b> The test data did not start at the "
+                     "beginning of the drive, so the first part of the drive was not tested.")
     elif kind == "fake" and not quick:
         f.append(f"<b>The first {gb(a['usable'])} works.</b> Every block in this area read back exactly as written.")
         f.append(f"<b>Beyond that, {gb(r['bad_bytes'])} failed.</b> "
